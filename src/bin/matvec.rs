@@ -42,10 +42,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     w[0] = 100.0;
     let x_cpu: Vec<f32> = (0..n).map(|_| random()).collect();
 
-    // quantize: the biggest weight maps to 127
-    let max = w.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    let scale = max / 127.0;
-    let q: Vec<i8> = w.iter().map(|v| (v / scale).round() as i8).collect();
+    // quantize: each row gets its own scale, so its biggest weight maps to 127
+    let scales: Vec<f32> = w
+        .chunks(n as usize)
+        .map(|row| row.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0)
+        .collect();
+    let q: Vec<i8> = w
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v / scales[i / n as usize]).round() as i8)
+        .collect();
+    let s = stream.clone_htod(&scales)?;
+    let ones = stream.clone_htod(&vec![1.0f32; n as usize])?;
 
     let w_f32 = stream.clone_htod(&w)?;
     let w_i8 = stream.clone_htod(&q)?;
@@ -58,14 +66,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shared_mem_bytes: 0,
     };
 
-    // f32 weights need no scaling
-    let one = 1.0f32;
+    // f32 weights need no scaling, so every row's scale is 1.0
     let secs = median(&stream, || {
         unsafe {
             stream
                 .launch_builder(&f32_kernel)
                 .arg(&n)
-                .arg(&one)
+                .arg(&ones)
                 .arg(&w_f32)
                 .arg(&x)
                 .arg(&mut y)
@@ -76,13 +83,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let y_f32 = stream.clone_dtoh(&y)?;
     println!("f32:  {:.3} ms", secs * 1000.0);
 
-    // int8 weights: multiply by `scale` to get back to real values
+    // int8 weights: multiply each row by its scale to get back real values
     let secs = median(&stream, || {
         unsafe {
             stream
                 .launch_builder(&i8_kernel)
                 .arg(&n)
-                .arg(&scale)
+                .arg(&s)
                 .arg(&w_i8)
                 .arg(&x)
                 .arg(&mut y)

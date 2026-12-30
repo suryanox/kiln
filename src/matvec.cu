@@ -1,8 +1,8 @@
-// Matrix x vector: one team (block) per row. Result is multiplied by `scale`.
+// Matrix x vector: one team (block) per row. Each row has its own scale.
 #define TEAM 256 // must match block_dim
 
 template <typename T>
-__device__ void matvec(int n, float scale, const T* w, const float* x, float* y) {
+__device__ void matvec(int n, const float* scale, const T* w, const float* x, float* y) {
     __shared__ float part[TEAM];
     int row = blockIdx.x;
     int t = threadIdx.x;
@@ -19,15 +19,15 @@ __device__ void matvec(int n, float scale, const T* w, const float* x, float* y)
         if (t < half) part[t] += part[t + half];
         __syncthreads();
     }
-    if (t == 0) y[row] = part[0] * scale;
+    if (t == 0) y[row] = part[0] * scale[row];
 }
 
 // weights as 4-byte floats
-extern "C" __global__ void matvec_f32(int n, float scale, const float* w, const float* x, float* y) {
+extern "C" __global__ void matvec_f32(int n, const float* scale, const float* w, const float* x, float* y) {
     matvec(n, scale, w, x, y);
 }
 
 // weights as 1-byte integers
-extern "C" __global__ void matvec_i8(int n, float scale, const signed char* w, const float* x, float* y) {
+extern "C" __global__ void matvec_i8(int n, const float* scale, const signed char* w, const float* x, float* y) {
     matvec(n, scale, w, x, y);
 }

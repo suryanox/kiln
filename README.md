@@ -31,3 +31,5 @@ int8 only helped once memory traffic became the limit.
 |----------|----------|----------------|----------|
 | 1.043 ms | 0.379 ms | 0.399%         | 2.75×    |
 
+Outlier test: setting one weight to 100.0 raised the error to 36.4%, because the single scale stretched to fit it and the other weights rounded to just -1, 0 or 1.
+
