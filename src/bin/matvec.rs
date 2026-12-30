@@ -29,9 +29,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let n: i32 = 8192;
     let len = (n * n) as usize;
-    let w_f32 = stream.clone_htod(&vec![1.0f32; len])?;
-    let w_i8 = stream.clone_htod(&vec![2i8; len])?;
-    let x = stream.clone_htod(&vec![1.0f32; n as usize])?;
+    // random numbers between -1 and 1, with no extra crate
+    let mut seed = 42u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    };
+    let w: Vec<f32> = (0..len).map(|_| random()).collect();
+    // experiment: make `w` mutable above and uncomment this
+    // w[0] = 100.0;
+    let x_cpu: Vec<f32> = (0..n).map(|_| random()).collect();
+
+    // quantize: the biggest weight maps to 127
+    let max = w.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let scale = max / 127.0;
+    let q: Vec<i8> = w.iter().map(|v| (v / scale).round() as i8).collect();
+
+    let w_f32 = stream.clone_htod(&w)?;
+    let w_i8 = stream.clone_htod(&q)?;
+    let x = stream.clone_htod(&x_cpu)?;
     let mut y = stream.alloc_zeros::<f32>(n as usize)?;
 
     let cfg = LaunchConfig {
@@ -40,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shared_mem_bytes: 0,
     };
 
-    // f32 weights: 1.0, so scale is 1.0
+    // f32 weights need no scaling
     let one = 1.0f32;
     let secs = median(&stream, || {
         unsafe {
@@ -55,17 +73,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok(())
     })?;
-    assert!(stream.clone_dtoh(&y)?.iter().all(|&v| v == n as f32), "f32 wrong");
+    let y_f32 = stream.clone_dtoh(&y)?;
     println!("f32:  {:.3} ms", secs * 1000.0);
 
-    // int8 weights: 2, with scale 0.5, means 1.0
-    let half = 0.5f32;
+    // int8 weights: multiply by `scale` to get back to real values
     let secs = median(&stream, || {
         unsafe {
             stream
                 .launch_builder(&i8_kernel)
                 .arg(&n)
-                .arg(&half)
+                .arg(&scale)
                 .arg(&w_i8)
                 .arg(&x)
                 .arg(&mut y)
@@ -73,8 +90,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok(())
     })?;
-    assert!(stream.clone_dtoh(&y)?.iter().all(|&v| v == n as f32), "int8 wrong");
+    let y_i8 = stream.clone_dtoh(&y)?;
     println!("int8: {:.3} ms", secs * 1000.0);
+
+    // how far is int8 from f32, relative to the size of the answer?
+    let diff: f32 = y_f32.iter().zip(&y_i8).map(|(a, b)| (a - b).powi(2)).sum();
+    let size: f32 = y_f32.iter().map(|a| a * a).sum();
+    println!("error: {:.3}%", (diff / size).sqrt() * 100.0);
 
     Ok(())
 }
