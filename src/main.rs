@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut data = stream.clone_htod(&input)?; // CPU -> GPU
 
     let cfg = LaunchConfig {
-        grid_dim: (4, 1, 1),    // 4 blocks
+        grid_dim: (1, 1, 1),    // 4 blocks
         block_dim: (256, 1, 1), // 256 threads each
         shared_mem_bytes: 0,
     };
@@ -21,6 +21,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let out = stream.clone_dtoh(&data)?; // GPU -> CPU
-    println!("{:?}", &out[..5]);
+    println!("out[255] = {}, out[256] = {}", out[255], out[256]);
     Ok(())
 }
