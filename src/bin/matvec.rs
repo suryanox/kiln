@@ -37,9 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seed ^= seed << 17;
         (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
     };
-    let w: Vec<f32> = (0..len).map(|_| random()).collect();
-    // experiment: make `w` mutable above and uncomment this
-    // w[0] = 100.0;
+    let mut w: Vec<f32> = (0..len).map(|_| random()).collect();
+    // experiment: one unusually large weight
+    w[0] = 100.0;
     let x_cpu: Vec<f32> = (0..n).map(|_| random()).collect();
 
     // quantize: the biggest weight maps to 127
