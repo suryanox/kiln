@@ -20,8 +20,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shared_mem_bytes: 0,
     };
 
-    let mut secs = f64::MAX;
-    for _ in 0..5 {
+    let mut times = Vec::new();
+    for i in 0..25 {
         stream.synchronize()?;
         let start = std::time::Instant::now();
         unsafe {
@@ -31,18 +31,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .arg(&a)
                 .arg(&b)
                 .arg(&mut c)
-                .launch(cfg)?;
+                .launch(cfg.clone())?;
         }
         stream.synchronize()?;
-        secs = secs.min(start.elapsed().as_secs_f64());
+        if i >= 5 {
+            times.push(start.elapsed().as_secs_f64()); // skip 5 warm-up runs
+        }
     }
-
-    let out = stream.clone_dtoh(&c)?;
-    println!("first = {} (expected {})", out[0], 2 * n);
-    println!("time = {:.3} s", secs);
+    times.sort_by(f64::total_cmp);
+    let secs = times[times.len() / 2]; // median
     println!(
-        "speed = {:.1} GFLOPS",
-        2.0 * (n as f64).powi(3) / secs / 1e9
+        "fastest {:.4} s, slowest {:.4} s",
+        times[0],
+        times[times.len() - 1]
     );
     Ok(())
 }
