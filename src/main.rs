@@ -20,19 +20,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shared_mem_bytes: 0,
     };
 
-    stream.synchronize()?; // finish the copying first
-    let start = std::time::Instant::now();
-    unsafe {
-        stream
-            .launch_builder(&kernel)
-            .arg(&n)
-            .arg(&a)
-            .arg(&b)
-            .arg(&mut c)
-            .launch(cfg)?;
+    let mut secs = f64::MAX;
+    for _ in 0..5 {
+        stream.synchronize()?;
+        let start = std::time::Instant::now();
+        unsafe {
+            stream
+                .launch_builder(&kernel)
+                .arg(&n)
+                .arg(&a)
+                .arg(&b)
+                .arg(&mut c)
+                .launch(cfg)?;
+        }
+        stream.synchronize()?;
+        secs = secs.min(start.elapsed().as_secs_f64());
     }
-    stream.synchronize()?; // wait for the GPU to finish
-    let secs = start.elapsed().as_secs_f64();
 
     let out = stream.clone_dtoh(&c)?;
     println!("first = {} (expected {})", out[0], 2 * n);
