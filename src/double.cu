@@ -1,4 +1,10 @@
-extern "C" __global__ void double_it(int n, float* data) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) data[i] *= 2.0f;
+extern "C" __global__ void matmul(int n, const float* a, const float* b, float* c) {
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < n && col < n) {
+        float sum = 0.0f;
+        for (int k = 0; k < n; k++)
+            sum += a[row * n + k] * b[k * n + col];
+        c[row * n + col] = sum;
+    }
 }
