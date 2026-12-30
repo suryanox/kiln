@@ -33,3 +33,5 @@ int8 only helped once memory traffic became the limit.
 
 Outlier test: setting one weight to 100.0 raised the error to 36.4%, because the single scale stretched to fit it and the other weights rounded to just -1, 0 or 1.
 
+Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.022 ms, int8 0.372 ms), because the outlier now only affects its own row.
+
