@@ -1,13 +1,25 @@
-// Matrix x vector: one worker per row. Result is multiplied by `scale`.
+// Matrix x vector: one team (block) per row. Result is multiplied by `scale`.
+#define TEAM 256 // must match block_dim
+
 template <typename T>
 __device__ void matvec(int n, float scale, const T* w, const float* x, float* y) {
-    int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < n) {
-        float sum = 0.0f;
-        for (int col = 0; col < n; col++)
-            sum += (float)w[(size_t)row * n + col] * x[col];
-        y[row] = sum * scale;
+    __shared__ float part[TEAM];
+    int row = blockIdx.x;
+    int t = threadIdx.x;
+
+    // neighbouring workers read neighbouring columns
+    float sum = 0.0f;
+    for (int col = t; col < n; col += TEAM)
+        sum += (float)w[(size_t)row * n + col] * x[col];
+
+    // combine the parts: 256 -> 128 -> 64 ... -> 1
+    part[t] = sum;
+    __syncthreads();
+    for (int half = TEAM / 2; half > 0; half /= 2) {
+        if (t < half) part[t] += part[t + half];
+        __syncthreads();
     }
+    if (t == 0) y[row] = part[0] * scale;
 }
 
 // weights as 4-byte floats

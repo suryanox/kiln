@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut y = stream.alloc_zeros::<f32>(n as usize)?;
 
     let cfg = LaunchConfig {
-        grid_dim: ((n as u32).div_ceil(256), 1, 1),
+        grid_dim: (n as u32, 1, 1), // one block per row
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
