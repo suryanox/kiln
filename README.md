@@ -13,3 +13,21 @@ A small LLM inference engine in Rust with handwritten CUDA kernels, built to lea
 | 32 × 32 tile, 2 × 2 patch | 0.0100 s | ~1,720 | 3.6× |
 
 A 4 × 4 patch showed no clear gain over 2 × 2 (middle of three runs: ~1,560 GFLOPS).
+
+### Matrix × vector, 8192 × 8192
+
+Tesla T4 (Colab), median of 20 runs, all weights equal.
+
+| Version            | f32      | int8     |
+|--------------------|----------|----------|
+| One thread per row | 4.327 ms | 4.320 ms |
+| One block per row  | 1.041 ms | 0.358 ms |
+
+int8 only helped once memory traffic became the limit.
+
+### Quantization, random weights
+
+| f32      | int8     | Relative error | Speed-up |
+|----------|----------|----------------|----------|
+| 1.043 ms | 0.379 ms | 0.399%         | 2.75×    |
+
