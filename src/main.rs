@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let b = stream.clone_htod(&vec![2.0f32; len])?;
     let mut c = stream.alloc_zeros::<f32>(len)?;
 
-    let teams = (n as u32).div_ceil(16);
+    let teams = (n as u32).div_ceil(32);
     let cfg = LaunchConfig {
         grid_dim: (teams, teams, 1),
         block_dim: (16, 16, 1),
@@ -38,6 +38,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             times.push(start.elapsed().as_secs_f64()); // skip 5 warm-up runs
         }
     }
+    let out = stream.clone_dtoh(&c)?;
+    assert!(out.iter().all(|&v| v == 4096.0), "wrong answer");
+
     times.sort_by(f64::total_cmp);
     let secs = times[times.len() / 2]; // median
     println!("median = {:.4} s", secs);
