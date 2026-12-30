@@ -40,10 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     times.sort_by(f64::total_cmp);
     let secs = times[times.len() / 2]; // median
+    println!("median = {:.4} s", secs);
     println!(
-        "fastest {:.4} s, slowest {:.4} s",
-        times[0],
-        times[times.len() - 1]
+        "speed = {:.1} GFLOPS",
+        2.0 * (n as f64).powi(3) / secs / 1e9
     );
     Ok(())
 }
