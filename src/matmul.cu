@@ -1,4 +1,4 @@
-#define TILE 16
+#define TILE 32
 
 // n must be a multiple of 16
 extern "C" __global__ void matmul(int n, const float* a, const float* b, float* c) {
