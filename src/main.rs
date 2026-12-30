@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let teams = (n as u32).div_ceil(32);
     let cfg = LaunchConfig {
         grid_dim: (teams, teams, 1),
-        block_dim: (16, 16, 1),
+        block_dim: (8, 8, 1),
         shared_mem_bytes: 0,
     };
 
