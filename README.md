@@ -35,3 +35,12 @@ Outlier test: setting one weight to 100.0 raised the error to 36.4%, because the
 
 Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.022 ms, int8 0.372 ms), because the outlier now only affects its own row.
 
+### Real weights: SmolLM2-135M
+
+`model.layers.0.mlp.gate_proj.weight` (1536 × 576), made-up input, Tesla T4, median of 20 runs.
+
+| f32      | int8 (per-row) | Relative error |
+|----------|----------------|----------------|
+| 0.037 ms | 0.037 ms       | 0.815%         |
+
+
