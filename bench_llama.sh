@@ -8,7 +8,8 @@ if [ ! -d /content/llama.cpp ]; then
 fi
 
 cmake -S /content/llama.cpp -B /content/llama.cpp/build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build /content/llama.cpp/build -j --target llama-bench
+# only 2 compile jobs at once: more runs Colab out of memory
+cmake --build /content/llama.cpp/build -j 2 --target llama-bench
 
 # download the model and convert it to llama.cpp's format, keeping f32
 python -c "from huggingface_hub import snapshot_download; snapshot_download('HuggingFaceTB/SmolLM2-135M', local_dir='/content/smollm2', allow_patterns=['*.json', '*.txt', 'model.safetensors'])"
