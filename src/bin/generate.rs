@@ -39,7 +39,7 @@ fn main() -> Res<()> {
     print!("{prompt}");
     std::io::stdout().flush()?;
     let mut printed = tokenizer.decode(&ids, true).map_err(|e| e.to_string())?.len();
-    let start = std::time::Instant::now();
+    let mut start = std::time::Instant::now();
     let mut made = 0;
 
     // one KV cache per layer; `past` counts the tokens already in it
@@ -73,6 +73,10 @@ fn main() -> Res<()> {
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
             .unwrap() as u32;
         made += 1;
+        // start timing after the first token, so the prompt and setup don't count
+        if made == 1 {
+            start = std::time::Instant::now();
+        }
 
         if Some(next) == end {
             break;
@@ -89,7 +93,8 @@ fn main() -> Res<()> {
     }
 
     let secs = start.elapsed().as_secs_f64();
-    println!("\n\n{made} tokens in {secs:.2} s = {:.1} tokens/s", made as f64 / secs);
+    let timed = made - 1;
+    println!("\n\n{timed} tokens in {secs:.2} s = {:.1} tokens/s", timed as f64 / secs);
 
     Ok(())
 }
