@@ -19,6 +19,14 @@ const EPS: f32 = 1e-5; // rms_norm_eps
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 pub type Buf = CudaSlice<f32>;
 
+pub const MAX_TOKENS: usize = 1024; // must match kvcache.cu
+
+// one layer's saved keys and values
+pub struct Cache {
+    k: Buf,
+    v: Buf,
+}
+
 // read one tensor from the model file as f32
 pub fn values(model: &SafeTensors, name: &str) -> Res<Vec<f32>> {
     let tensor = model.tensor(name)?;
@@ -67,6 +75,9 @@ pub struct Gpu {
     linear: CudaFunction,
     silu_mul: CudaFunction,
     add: CudaFunction,
+    append: CudaFunction,
+    rope_at: CudaFunction,
+    attention_at: CudaFunction,
 }
 
 impl Gpu {
@@ -76,6 +87,7 @@ impl Gpu {
             Ok(ctx.load_module(compile_ptx(source)?)?.load_function(name)?)
         };
         let mlp = include_str!("mlp.cu");
+        let kv = include_str!("kvcache.cu");
         Ok(Gpu {
             stream: ctx.default_stream(),
             rmsnorm: load(include_str!("rmsnorm.cu"), "rmsnorm")?,
@@ -84,6 +96,9 @@ impl Gpu {
             linear: load(mlp, "linear")?,
             silu_mul: load(mlp, "silu_mul")?,
             add: load(include_str!("add.cu"), "add")?,
+            append: load(kv, "append")?,
+            rope_at: load(kv, "rope_at")?,
+            attention_at: load(kv, "attention_at")?,
         })
     }
 
@@ -127,6 +142,75 @@ impl Gpu {
         let mixed = self.silu_mul(&gate, &up, tokens * INNER)?;
         let down = self.linear(&mixed, &w.down, INNER, HIDDEN, tokens)?;
         self.add(&h, &down, len)
+    }
+
+    pub fn new_cache(&self) -> Res<Cache> {
+        let len = MAX_TOKENS * KV_HEADS * DIM;
+        Ok(Cache {
+            k: self.stream.alloc_zeros::<f32>(len)?,
+            v: self.stream.alloc_zeros::<f32>(len)?,
+        })
+    }
+
+    // like `layer`, but x holds only the new tokens; `past` tokens are in the cache
+    pub fn layer_cached(&self, x: &Buf, w: &Layer, cache: &mut Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {
+        let len = tokens * HIDDEN;
+        let kv_len = tokens * KV_HEADS * DIM;
+        let offset = past * KV_HEADS * DIM;
+
+        // 1. attention block
+        let n1 = self.rmsnorm(x, &w.input_norm, tokens)?;
+        let q = self.linear(&n1, &w.q, HIDDEN, HEADS * DIM, tokens)?;
+        let k = self.linear(&n1, &w.k, HIDDEN, KV_HEADS * DIM, tokens)?;
+        let v = self.linear(&n1, &w.v, HIDDEN, KV_HEADS * DIM, tokens)?;
+        let q = self.rope_at(&q, past, HEADS, tokens)?;
+        let k = self.rope_at(&k, past, KV_HEADS, tokens)?;
+        self.append(&k, &mut cache.k, offset, kv_len)?;
+        self.append(&v, &mut cache.v, offset, kv_len)?;
+        let a = self.attention_at(&q, cache, past, tokens)?;
+        let o = self.linear(&a, &w.o, HIDDEN, HIDDEN, tokens)?;
+        let h = self.add(x, &o, len)?;
+
+        // 2. feed-forward block
+        let n2 = self.rmsnorm(&h, &w.post_norm, tokens)?;
+        let gate = self.linear(&n2, &w.gate, HIDDEN, INNER, tokens)?;
+        let up = self.linear(&n2, &w.up, HIDDEN, INNER, tokens)?;
+        let mixed = self.silu_mul(&gate, &up, tokens * INNER)?;
+        let down = self.linear(&mixed, &w.down, INNER, HIDDEN, tokens)?;
+        self.add(&h, &down, len)
+    }
+
+    fn append(&self, src: &Buf, dst: &mut Buf, offset: usize, len: usize) -> Result<(), DriverError> {
+        let (n, at) = (len as i32, offset as i32);
+        unsafe {
+            self.stream.launch_builder(&self.append)
+                .arg(&n).arg(&at).arg(src).arg(dst)
+                .launch(grid(len.div_ceil(256), 1, 256))?;
+        }
+        Ok(())
+    }
+
+    fn rope_at(&self, x: &Buf, past: usize, heads: usize, tokens: usize) -> Result<Buf, DriverError> {
+        let mut y = self.stream.alloc_zeros::<f32>(tokens * heads * DIM)?;
+        let (first, h, dim, theta) = (past as i32, heads as i32, DIM as i32, THETA);
+        unsafe {
+            self.stream.launch_builder(&self.rope_at)
+                .arg(&first).arg(&h).arg(&dim).arg(&theta).arg(x).arg(&mut y)
+                .launch(grid(heads, tokens, 32))?;
+        }
+        Ok(y)
+    }
+
+    fn attention_at(&self, q: &Buf, cache: &Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {
+        let mut out = self.stream.alloc_zeros::<f32>(tokens * HIDDEN)?;
+        let (first, heads, kv_heads, dim) = (past as i32, HEADS as i32, KV_HEADS as i32, DIM as i32);
+        unsafe {
+            self.stream.launch_builder(&self.attention_at)
+                .arg(&first).arg(&heads).arg(&kv_heads).arg(&dim)
+                .arg(q).arg(&cache.k).arg(&cache.v).arg(&mut out)
+                .launch(grid(HEADS, tokens, 256))?;
+        }
+        Ok(out)
     }
 
     pub fn linear(&self, x: &Buf, w: &Buf, in_dim: usize, out_dim: usize, tokens: usize) -> Result<Buf, DriverError> {

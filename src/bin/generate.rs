@@ -2,7 +2,7 @@
 // Usage: cargo run --release --bin generate -- "The capital of France is"
 use std::io::Write;
 
-use kiln::{Gpu, HIDDEN, LAYERS, Res, values};
+use kiln::{Gpu, HIDDEN, LAYERS, MAX_TOKENS, Res, values};
 use safetensors::SafeTensors;
 use tokenizers::Tokenizer;
 
@@ -32,7 +32,7 @@ fn main() -> Res<()> {
     let encoded = tokenizer.encode(prompt.as_str(), false).map_err(|e| e.to_string())?;
     let mut ids: Vec<u32> = encoded.get_ids().to_vec();
     let prompt_len = ids.len();
-    if prompt_len == 0 || prompt_len + NEW_TOKENS > 1024 {
+    if prompt_len == 0 || prompt_len + NEW_TOKENS > MAX_TOKENS {
         return Err("prompt must be between 1 and 984 tokens".into());
     }
 
@@ -42,18 +42,26 @@ fn main() -> Res<()> {
     let start = std::time::Instant::now();
     let mut made = 0;
 
+    // one KV cache per layer; `past` counts the tokens already in it
+    let mut caches = (0..LAYERS)
+        .map(|_| gpu.new_cache())
+        .collect::<Res<Vec<_>>>()?;
+    let mut past = 0;
+
     for _ in 0..NEW_TOKENS {
-        // every token so far goes through the whole model again (no KV cache yet)
-        let tokens = ids.len();
-        let x_cpu: Vec<f32> = ids
+        // only the tokens the model hasn't seen: the prompt first, then one at a time
+        let new = &ids[past..];
+        let tokens = new.len();
+        let x_cpu: Vec<f32> = new
             .iter()
             .map(|&id| id as usize)
             .flat_map(|id| embed[id * HIDDEN..(id + 1) * HIDDEN].iter().copied())
             .collect();
         let mut x = gpu.stream.clone_htod(&x_cpu)?;
-        for layer in &layers {
-            x = gpu.layer(&x, layer, tokens)?;
+        for (layer, cache) in layers.iter().zip(&mut caches) {
+            x = gpu.layer_cached(&x, layer, cache, past, tokens)?;
         }
+        past = ids.len();
         let x = gpu.rmsnorm(&x, &final_norm, tokens)?;
 
         // score the vocabulary for the last token, take the best
