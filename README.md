@@ -48,5 +48,6 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - RMSNorm: checked against a CPU version with real SmolLM2-135M weights and made-up input. Largest difference 0.00000012 (largest output 0.4251).
 - RoPE: checked against a CPU version of the same formula (128 tokens, 9 heads, 64 numbers each). Largest difference 0.00001057.
 - Causal attention: checked against a CPU version (300 tokens, 9 heads, 3 KV heads, made-up input). Largest difference 0.00000009. No KV cache yet.
+- Feed-forward block: checked against a CPU version with real SmolLM2-135M weights (8 tokens, 576 → 1536 → 576, made-up input). Largest difference 0.00042725 (largest output 340.0623).
 
 
