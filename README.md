@@ -50,5 +50,6 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - Causal attention: checked against a CPU version (300 tokens, 9 heads, 3 KV heads, made-up input). Largest difference 0.00000009. No KV cache yet.
 - Feed-forward block: checked against a CPU version with real SmolLM2-135M weights (8 tokens, 576 → 1536 → 576, made-up input). Largest difference 0.00042725 (largest output 340.0623).
 - Full layer 0: matches PyTorch on real SmolLM2-135M weights (16 tokens, made-up input). Largest difference 0.00000525 (largest output 12.4255).
+- Full model (30 layers): same next token as PyTorch (260) for 8 made-up token ids. Largest score difference 0.000025 (largest score 20.3306).
 
 

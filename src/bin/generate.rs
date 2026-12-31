@@ -1,0 +1,87 @@
+// Type a sentence, watch SmolLM2-135M continue it.
+// Usage: cargo run --release --bin generate -- "The capital of France is"
+use std::io::Write;
+
+use kiln::{Gpu, HIDDEN, LAYERS, Res, values};
+use safetensors::SafeTensors;
+use tokenizers::Tokenizer;
+
+const NEW_TOKENS: usize = 40;
+
+fn main() -> Res<()> {
+    let prompt = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "The capital of France is".to_string());
+
+    let tokenizer = Tokenizer::from_file("tokenizer.json").map_err(|e| e.to_string())?;
+    let end = tokenizer.token_to_id("<|endoftext|>");
+
+    // load the model once
+    let file = std::fs::read("model.safetensors")?;
+    let model = SafeTensors::deserialize(&file)?;
+    let gpu = Gpu::new()?;
+    let embed = values(&model, "model.embed_tokens.weight")?;
+    let vocab = embed.len() / HIDDEN;
+    let layers = (0..LAYERS)
+        .map(|n| gpu.load_layer(&model, n))
+        .collect::<Res<Vec<_>>>()?;
+    let final_norm = gpu.stream.clone_htod(&values(&model, "model.norm.weight")?)?;
+    let output = gpu.stream.clone_htod(&embed)?;
+
+    // words -> token ids
+    let encoded = tokenizer.encode(prompt.as_str(), false).map_err(|e| e.to_string())?;
+    let mut ids: Vec<u32> = encoded.get_ids().to_vec();
+    let prompt_len = ids.len();
+    if prompt_len == 0 || prompt_len + NEW_TOKENS > 1024 {
+        return Err("prompt must be between 1 and 984 tokens".into());
+    }
+
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut printed = tokenizer.decode(&ids, true).map_err(|e| e.to_string())?.len();
+    let start = std::time::Instant::now();
+    let mut made = 0;
+
+    for _ in 0..NEW_TOKENS {
+        // every token so far goes through the whole model again (no KV cache yet)
+        let tokens = ids.len();
+        let x_cpu: Vec<f32> = ids
+            .iter()
+            .map(|&id| id as usize)
+            .flat_map(|id| embed[id * HIDDEN..(id + 1) * HIDDEN].iter().copied())
+            .collect();
+        let mut x = gpu.stream.clone_htod(&x_cpu)?;
+        for layer in &layers {
+            x = gpu.layer(&x, layer, tokens)?;
+        }
+        let x = gpu.rmsnorm(&x, &final_norm, tokens)?;
+
+        // score the vocabulary for the last token, take the best
+        let all = gpu.stream.clone_dtoh(&x)?;
+        let last = gpu.stream.clone_htod(&all[(tokens - 1) * HIDDEN..])?;
+        let logits = gpu.linear(&last, &output, HIDDEN, vocab, 1)?;
+        let logits = gpu.stream.clone_dtoh(&logits)?;
+        let next = (0..vocab)
+            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+            .unwrap() as u32;
+        made += 1;
+
+        if Some(next) == end {
+            break;
+        }
+        ids.push(next);
+
+        // print only the new text, waiting if a character is still incomplete
+        let text = tokenizer.decode(&ids, true).map_err(|e| e.to_string())?;
+        if !text.ends_with('\u{FFFD}') {
+            print!("{}", text.get(printed..).unwrap_or(""));
+            std::io::stdout().flush()?;
+            printed = text.len();
+        }
+    }
+
+    let secs = start.elapsed().as_secs_f64();
+    println!("\n\n{made} tokens in {secs:.2} s = {:.1} tokens/s", made as f64 / secs);
+
+    Ok(())
+}

@@ -3,3 +3,4 @@
 layer_*.bin
 logits.bin
 token_ids.txt
+tokenizer.json

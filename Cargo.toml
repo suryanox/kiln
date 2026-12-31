@@ -5,4 +5,5 @@ edition = "2024"
 
 [dependencies]
 safetensors = "0.5"
+tokenizers = "0.21"
 cudarc = { version = "0.19.10", features = ["cuda-version-from-build-system"] }
