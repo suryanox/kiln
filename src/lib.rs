@@ -1,0 +1,197 @@
+// Shared code: the GPU kernels and one SmolLM2-135M layer.
+use std::sync::Arc;
+
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
+};
+use cudarc::nvrtc::compile_ptx;
+use safetensors::{Dtype, SafeTensors};
+
+pub const HIDDEN: usize = 576; // hidden_size
+pub const INNER: usize = 1536; // intermediate_size
+pub const HEADS: usize = 9; // num_attention_heads
+pub const KV_HEADS: usize = 3; // num_key_value_heads
+pub const DIM: usize = 64; // head_dim
+pub const LAYERS: usize = 30; // num_hidden_layers
+const THETA: f32 = 100000.0; // rope_theta
+const EPS: f32 = 1e-5; // rms_norm_eps
+
+pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
+pub type Buf = CudaSlice<f32>;
+
+// read one tensor from the model file as f32
+pub fn values(model: &SafeTensors, name: &str) -> Res<Vec<f32>> {
+    let tensor = model.tensor(name)?;
+    let bytes = tensor.data();
+    Ok(match tensor.dtype() {
+        Dtype::F32 => bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+        // bfloat16 is the top half of an f32
+        Dtype::BF16 => bytes
+            .chunks_exact(2)
+            .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
+            .collect(),
+        other => return Err(format!("unsupported type {other:?}").into()),
+    })
+}
+
+// the weights of one layer, already on the GPU
+pub struct Layer {
+    input_norm: Buf,
+    q: Buf,
+    k: Buf,
+    v: Buf,
+    o: Buf,
+    post_norm: Buf,
+    gate: Buf,
+    up: Buf,
+    down: Buf,
+}
+
+fn grid(x: usize, y: usize, block: u32) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (x as u32, y as u32, 1),
+        block_dim: (block, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+// the GPU side: a stream and the compiled kernels
+pub struct Gpu {
+    pub stream: Arc<CudaStream>,
+    rmsnorm: CudaFunction,
+    rope: CudaFunction,
+    attention: CudaFunction,
+    linear: CudaFunction,
+    silu_mul: CudaFunction,
+    add: CudaFunction,
+}
+
+impl Gpu {
+    pub fn new() -> Res<Self> {
+        let ctx = CudaContext::new(0)?;
+        let load = |source: &str, name: &str| -> Res<CudaFunction> {
+            Ok(ctx.load_module(compile_ptx(source)?)?.load_function(name)?)
+        };
+        let mlp = include_str!("mlp.cu");
+        Ok(Gpu {
+            stream: ctx.default_stream(),
+            rmsnorm: load(include_str!("rmsnorm.cu"), "rmsnorm")?,
+            rope: load(include_str!("rope.cu"), "rope")?,
+            attention: load(include_str!("attention.cu"), "attention")?,
+            linear: load(mlp, "linear")?,
+            silu_mul: load(mlp, "silu_mul")?,
+            add: load(include_str!("add.cu"), "add")?,
+        })
+    }
+
+    pub fn load_layer(&self, model: &SafeTensors, n: usize) -> Res<Layer> {
+        let w = |name: &str| -> Res<Buf> {
+            let data = values(model, &format!("model.layers.{n}.{name}.weight"))?;
+            Ok(self.stream.clone_htod(&data)?)
+        };
+        Ok(Layer {
+            input_norm: w("input_layernorm")?,
+            q: w("self_attn.q_proj")?,
+            k: w("self_attn.k_proj")?,
+            v: w("self_attn.v_proj")?,
+            o: w("self_attn.o_proj")?,
+            post_norm: w("post_attention_layernorm")?,
+            gate: w("mlp.gate_proj")?,
+            up: w("mlp.up_proj")?,
+            down: w("mlp.down_proj")?,
+        })
+    }
+
+    // run all tokens through one layer
+    pub fn layer(&self, x: &Buf, w: &Layer, tokens: usize) -> Result<Buf, DriverError> {
+        let len = tokens * HIDDEN;
+
+        // 1. attention block
+        let n1 = self.rmsnorm(x, &w.input_norm, tokens)?;
+        let q = self.linear(&n1, &w.q, HIDDEN, HEADS * DIM, tokens)?;
+        let k = self.linear(&n1, &w.k, HIDDEN, KV_HEADS * DIM, tokens)?;
+        let v = self.linear(&n1, &w.v, HIDDEN, KV_HEADS * DIM, tokens)?;
+        let q = self.rope(&q, HEADS, tokens)?;
+        let k = self.rope(&k, KV_HEADS, tokens)?;
+        let a = self.attention(&q, &k, &v, tokens)?;
+        let o = self.linear(&a, &w.o, HIDDEN, HIDDEN, tokens)?;
+        let h = self.add(x, &o, len)?;
+
+        // 2. feed-forward block
+        let n2 = self.rmsnorm(&h, &w.post_norm, tokens)?;
+        let gate = self.linear(&n2, &w.gate, HIDDEN, INNER, tokens)?;
+        let up = self.linear(&n2, &w.up, HIDDEN, INNER, tokens)?;
+        let mixed = self.silu_mul(&gate, &up, tokens * INNER)?;
+        let down = self.linear(&mixed, &w.down, INNER, HIDDEN, tokens)?;
+        self.add(&h, &down, len)
+    }
+
+    pub fn linear(&self, x: &Buf, w: &Buf, in_dim: usize, out_dim: usize, tokens: usize) -> Result<Buf, DriverError> {
+        let mut y = self.stream.alloc_zeros::<f32>(tokens * out_dim)?;
+        let (i, o) = (in_dim as i32, out_dim as i32);
+        unsafe {
+            self.stream.launch_builder(&self.linear)
+                .arg(&i).arg(&o).arg(x).arg(w).arg(&mut y)
+                .launch(grid(out_dim, tokens, 256))?;
+        }
+        Ok(y)
+    }
+
+    pub fn rmsnorm(&self, x: &Buf, w: &Buf, tokens: usize) -> Result<Buf, DriverError> {
+        let mut y = self.stream.alloc_zeros::<f32>(tokens * HIDDEN)?;
+        let (dim, eps) = (HIDDEN as i32, EPS);
+        unsafe {
+            self.stream.launch_builder(&self.rmsnorm)
+                .arg(&dim).arg(&eps).arg(x).arg(w).arg(&mut y)
+                .launch(grid(tokens, 1, 256))?;
+        }
+        Ok(y)
+    }
+
+    fn rope(&self, x: &Buf, heads: usize, tokens: usize) -> Result<Buf, DriverError> {
+        let mut y = self.stream.alloc_zeros::<f32>(tokens * heads * DIM)?;
+        let (h, dim, theta) = (heads as i32, DIM as i32, THETA);
+        unsafe {
+            self.stream.launch_builder(&self.rope)
+                .arg(&h).arg(&dim).arg(&theta).arg(x).arg(&mut y)
+                .launch(grid(heads, tokens, 32))?;
+        }
+        Ok(y)
+    }
+
+    fn attention(&self, q: &Buf, k: &Buf, v: &Buf, tokens: usize) -> Result<Buf, DriverError> {
+        let mut out = self.stream.alloc_zeros::<f32>(tokens * HIDDEN)?;
+        let (heads, kv_heads, dim) = (HEADS as i32, KV_HEADS as i32, DIM as i32);
+        unsafe {
+            self.stream.launch_builder(&self.attention)
+                .arg(&heads).arg(&kv_heads).arg(&dim).arg(q).arg(k).arg(v).arg(&mut out)
+                .launch(grid(HEADS, tokens, 256))?;
+        }
+        Ok(out)
+    }
+
+    fn silu_mul(&self, gate: &Buf, up: &Buf, len: usize) -> Result<Buf, DriverError> {
+        let mut out = self.stream.alloc_zeros::<f32>(len)?;
+        let n = len as i32;
+        unsafe {
+            self.stream.launch_builder(&self.silu_mul)
+                .arg(&n).arg(gate).arg(up).arg(&mut out)
+                .launch(grid(len.div_ceil(256), 1, 256))?;
+        }
+        Ok(out)
+    }
+
+    fn add(&self, a: &Buf, b: &Buf, len: usize) -> Result<Buf, DriverError> {
+        let mut out = self.stream.alloc_zeros::<f32>(len)?;
+        let n = len as i32;
+        unsafe {
+            self.stream.launch_builder(&self.add)
+                .arg(&n).arg(a).arg(b).arg(&mut out)
+                .launch(grid(len.div_ceil(256), 1, 256))?;
+        }
+        Ok(out)
+    }
+}
