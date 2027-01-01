@@ -83,8 +83,7 @@ pub struct Gpu {
     linear: CudaFunction,
     silu_mul: CudaFunction,
     add: CudaFunction,
-    append: CudaFunction,
-    rope_at: CudaFunction,
+    rope_cache: CudaFunction,
     attention_at: CudaFunction,
     gated: CudaFunction,
     add_rmsnorm: CudaFunction,
@@ -116,8 +115,7 @@ impl Gpu {
             linear: load(mlp, "linear_fast")?,
             silu_mul: load(mlp, "silu_mul")?,
             add: load(include_str!("add.cu"), "add")?,
-            append: load(kv, "append")?,
-            rope_at: load(kv, "rope_at")?,
+            rope_cache: load(kv, "rope_cache")?,
             attention_at: load(kv, "attention_at")?,
             gated: load(mlp, "gated")?,
             add_rmsnorm: load(include_str!("rmsnorm.cu"), "add_rmsnorm")?,
@@ -218,8 +216,6 @@ impl Gpu {
     // like `layer`, but x holds only the new tokens; `past` tokens are in the cache
     pub fn layer_cached(&self, x: &Buf, w: &Layer, cache: &mut Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {
         let len = tokens * HIDDEN;
-        let kv_len = tokens * KV_HEADS * DIM;
-        let offset = past * KV_HEADS * DIM;
 
         // 1. attention block
         // `recycle` hands a buffer back once the kernels reading it have been queued.
@@ -227,13 +223,9 @@ impl Gpu {
         let n1 = self.timed("rmsnorm", || self.rmsnorm(x, &w.input_norm, tokens))?;
         let (q_raw, k_raw, v) = self.timed("q k v o projections", || self.qkv(&n1, w, tokens))?;
         self.recycle(n1);
-        let q = self.timed("rope", || self.rope_at(&q_raw, past, HEADS, tokens))?;
-        let k = self.timed("rope", || self.rope_at(&k_raw, past, KV_HEADS, tokens))?;
+        let q = self.timed("rope + cache", || self.rope_cache(&q_raw, &k_raw, &v, cache, past, tokens))?;
         self.recycle(q_raw);
         self.recycle(k_raw);
-        self.timed("cache append", || self.append(&k, &mut cache.k, offset, kv_len))?;
-        self.timed("cache append", || self.append(&v, &mut cache.v, offset, kv_len))?;
-        self.recycle(k);
         self.recycle(v);
         let a = self.timed("attention", || self.attention_at(&q, cache, past, tokens))?;
         self.recycle(q);
@@ -306,25 +298,17 @@ impl Gpu {
         Ok((q, k, v))
     }
 
-    fn append(&self, src: &Buf, dst: &mut Buf, offset: usize, len: usize) -> Result<(), DriverError> {
-        let (n, at) = (len as i32, offset as i32);
+    fn rope_cache(&self, q: &Buf, k: &Buf, v: &Buf, cache: &mut Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {
+        let mut out = self.scratch(tokens * HEADS * DIM)?;
+        let (first, heads, kv_heads, dim, theta) = (past as i32, HEADS as i32, KV_HEADS as i32, DIM as i32, THETA);
         unsafe {
-            self.stream.launch_builder(&self.append)
-                .arg(&n).arg(&at).arg(src).arg(dst)
-                .launch(grid(len.div_ceil(256), 1, 256))?;
+            self.stream.launch_builder(&self.rope_cache)
+                .arg(&first).arg(&heads).arg(&kv_heads).arg(&dim).arg(&theta)
+                .arg(q).arg(k).arg(v)
+                .arg(&mut out).arg(&mut cache.k).arg(&mut cache.v)
+                .launch(grid(HEADS + 2 * KV_HEADS, tokens, 32))?;
         }
-        Ok(())
-    }
-
-    fn rope_at(&self, x: &Buf, past: usize, heads: usize, tokens: usize) -> Result<Buf, DriverError> {
-        let mut y = self.scratch(tokens * heads * DIM)?;
-        let (first, h, dim, theta) = (past as i32, heads as i32, DIM as i32, THETA);
-        unsafe {
-            self.stream.launch_builder(&self.rope_at)
-                .arg(&first).arg(&h).arg(&dim).arg(&theta).arg(x).arg(&mut y)
-                .launch(grid(heads, tokens, 32))?;
-        }
-        Ok(y)
+        Ok(out)
     }
 
     fn attention_at(&self, q: &Buf, cache: &Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {

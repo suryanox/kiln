@@ -1,32 +1,43 @@
-// Kernels for the KV cache. `first` is how many tokens came before this batch.
-#define TEAM 256        // must match block_dim for `attention_at`
-#define MAX_TOKENS 1024 // size of the shared score table and of the cache
+#define TEAM 256
+#define MAX_TOKENS 1024
 
-// copy new keys or values to the end of the cache
-extern "C" __global__ void append(int n, int offset, const float* src, float* dst) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[offset + i] = src[i];
-}
-
-// RoPE for tokens that start at position `first`
-extern "C" __global__ void rope_at(int first, int heads, int dim, float theta, const float* x, float* y) {
-    int head = blockIdx.x;
-    int token = blockIdx.y;
+__device__ void rotate(int pos, int dim, float theta, const float* x, float* y) {
     int i = threadIdx.x;
     int half = dim / 2;
+    if (i >= half) return;
+    float angle = pos * powf(theta, -2.0f * i / dim);
+    float c = cosf(angle), s = sinf(angle);
+    float a = x[i];
+    float b = x[i + half];
+    y[i] = a * c - b * s;
+    y[i + half] = b * c + a * s;
+}
 
-    if (i < half) {
-        size_t offset = ((size_t)token * heads + head) * dim;
-        float angle = (first + token) * powf(theta, -2.0f * i / dim);
-        float c = cosf(angle), s = sinf(angle);
-        float a = x[offset + i];
-        float b = x[offset + i + half];
-        y[offset + i] = a * c - b * s;
-        y[offset + i + half] = b * c + a * s;
+extern "C" __global__ void rope_cache(int first, int heads, int kv_heads, int dim, float theta,
+                                      const float* q_in, const float* k_in, const float* v_in,
+                                      float* q_out, float* k_cache, float* v_cache) {
+    int head = blockIdx.x;
+    int token = blockIdx.y;
+    int pos = first + token;
+
+    if (head < heads) {
+        size_t at = ((size_t)token * heads + head) * dim;
+        rotate(pos, dim, theta, q_in + at, q_out + at);
+        return;
+    }
+
+    int kv_head = (head - heads) % kv_heads;
+    size_t src = ((size_t)token * kv_heads + kv_head) * dim;
+    size_t dst = ((size_t)pos * kv_heads + kv_head) * dim;
+
+    if (head < heads + kv_heads) {
+        rotate(pos, dim, theta, k_in + src, k_cache + dst);
+    } else {
+        for (int i = threadIdx.x; i < dim; i += 32)
+            v_cache[dst + i] = v_in[src + i];
     }
 }
 
-// q and out hold only the new tokens; k and v hold every token so far
 extern "C" __global__ void attention_at(int first, int heads, int kv_heads, int dim,
                                         const float* q, const float* k, const float* v,
                                         float* out) {
