@@ -81,6 +81,7 @@ pub struct Gpu {
     rope_at: CudaFunction,
     attention_at: CudaFunction,
     gated: CudaFunction,
+    add_rmsnorm: CudaFunction,
     // seconds spent per part, only filled while profiling is on
     pub profile: RefCell<Option<BTreeMap<&'static str, f64>>>,
 }
@@ -105,6 +106,7 @@ impl Gpu {
             rope_at: load(kv, "rope_at")?,
             attention_at: load(kv, "attention_at")?,
             gated: load(mlp, "gated")?,
+            add_rmsnorm: load(include_str!("rmsnorm.cu"), "add_rmsnorm")?,
             profile: RefCell::new(None),
         })
     }
@@ -191,13 +193,26 @@ impl Gpu {
         self.timed("cache append", || self.append(&v, &mut cache.v, offset, kv_len))?;
         let a = self.timed("attention", || self.attention_at(&q, cache, past, tokens))?;
         let o = self.timed("q k v o projections", || self.linear(&a, &w.o, HIDDEN, HIDDEN, tokens))?;
-        let h = self.timed("add", || self.add(x, &o, len))?;
+        // residual add and the next norm share one launch
+        let (h, n2) = self.timed("add + rmsnorm", || self.add_norm(x, &o, &w.post_norm, tokens))?;
 
         // 2. feed-forward block
-        let n2 = self.timed("rmsnorm", || self.rmsnorm(&h, &w.post_norm, tokens))?;
         let mixed = self.timed("feed-forward", || self.gated(&n2, &w.gate, &w.up, tokens))?;
         let down = self.timed("feed-forward", || self.linear(&mixed, &w.down, INNER, HIDDEN, tokens))?;
         self.timed("add", || self.add(&h, &down, len))
+    }
+
+    // returns (a + b, RMSNorm(a + b))
+    fn add_norm(&self, a: &Buf, b: &Buf, w: &Buf, tokens: usize) -> Result<(Buf, Buf), DriverError> {
+        let mut h = self.scratch(tokens * HIDDEN)?;
+        let mut y = self.scratch(tokens * HIDDEN)?;
+        let (dim, eps) = (HIDDEN as i32, EPS);
+        unsafe {
+            self.stream.launch_builder(&self.add_rmsnorm)
+                .arg(&dim).arg(&eps).arg(a).arg(b).arg(w).arg(&mut h).arg(&mut y)
+                .launch(grid(tokens, 1, 256))?;
+        }
+        Ok((h, y))
     }
 
     fn append(&self, src: &Buf, dst: &mut Buf, offset: usize, len: usize) -> Result<(), DriverError> {
