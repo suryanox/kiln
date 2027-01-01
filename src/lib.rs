@@ -90,7 +90,7 @@ pub struct Gpu {
     add_rmsnorm: CudaFunction,
     linear_i8: CudaFunction,
     gated_i8: CudaFunction,
-    int8: bool, // set by KILN_INT8=1
+    pub int8: bool, // set by KILN_INT8=1; decides how `weights` loads
     // seconds spent per part, only filled while profiling is on
     pub profile: RefCell<Option<BTreeMap<&'static str, f64>>>,
 }
