@@ -1,4 +1,6 @@
 // Shared code: the GPU kernels and one SmolLM2-135M layer.
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cudarc::driver::{
@@ -78,6 +80,8 @@ pub struct Gpu {
     append: CudaFunction,
     rope_at: CudaFunction,
     attention_at: CudaFunction,
+    // seconds spent per part, only filled while profiling is on
+    pub profile: RefCell<Option<BTreeMap<&'static str, f64>>>,
 }
 
 impl Gpu {
@@ -99,6 +103,7 @@ impl Gpu {
             append: load(kv, "append")?,
             rope_at: load(kv, "rope_at")?,
             attention_at: load(kv, "attention_at")?,
+            profile: RefCell::new(None),
         })
     }
 
@@ -152,6 +157,21 @@ impl Gpu {
         })
     }
 
+    // run one step; while profiling, wait for the GPU and record how long it took
+    pub fn timed<T>(&self, name: &'static str, step: impl FnOnce() -> Result<T, DriverError>) -> Result<T, DriverError> {
+        if self.profile.borrow().is_none() {
+            return step();
+        }
+        self.stream.synchronize()?;
+        let start = std::time::Instant::now();
+        let result = step()?;
+        self.stream.synchronize()?;
+        if let Some(times) = self.profile.borrow_mut().as_mut() {
+            *times.entry(name).or_insert(0.0) += start.elapsed().as_secs_f64();
+        }
+        Ok(result)
+    }
+
     // like `layer`, but x holds only the new tokens; `past` tokens are in the cache
     pub fn layer_cached(&self, x: &Buf, w: &Layer, cache: &mut Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {
         let len = tokens * HIDDEN;
@@ -159,25 +179,25 @@ impl Gpu {
         let offset = past * KV_HEADS * DIM;
 
         // 1. attention block
-        let n1 = self.rmsnorm(x, &w.input_norm, tokens)?;
-        let q = self.linear(&n1, &w.q, HIDDEN, HEADS * DIM, tokens)?;
-        let k = self.linear(&n1, &w.k, HIDDEN, KV_HEADS * DIM, tokens)?;
-        let v = self.linear(&n1, &w.v, HIDDEN, KV_HEADS * DIM, tokens)?;
-        let q = self.rope_at(&q, past, HEADS, tokens)?;
-        let k = self.rope_at(&k, past, KV_HEADS, tokens)?;
-        self.append(&k, &mut cache.k, offset, kv_len)?;
-        self.append(&v, &mut cache.v, offset, kv_len)?;
-        let a = self.attention_at(&q, cache, past, tokens)?;
-        let o = self.linear(&a, &w.o, HIDDEN, HIDDEN, tokens)?;
-        let h = self.add(x, &o, len)?;
+        let n1 = self.timed("rmsnorm", || self.rmsnorm(x, &w.input_norm, tokens))?;
+        let q = self.timed("q k v o projections", || self.linear(&n1, &w.q, HIDDEN, HEADS * DIM, tokens))?;
+        let k = self.timed("q k v o projections", || self.linear(&n1, &w.k, HIDDEN, KV_HEADS * DIM, tokens))?;
+        let v = self.timed("q k v o projections", || self.linear(&n1, &w.v, HIDDEN, KV_HEADS * DIM, tokens))?;
+        let q = self.timed("rope", || self.rope_at(&q, past, HEADS, tokens))?;
+        let k = self.timed("rope", || self.rope_at(&k, past, KV_HEADS, tokens))?;
+        self.timed("cache append", || self.append(&k, &mut cache.k, offset, kv_len))?;
+        self.timed("cache append", || self.append(&v, &mut cache.v, offset, kv_len))?;
+        let a = self.timed("attention", || self.attention_at(&q, cache, past, tokens))?;
+        let o = self.timed("q k v o projections", || self.linear(&a, &w.o, HIDDEN, HIDDEN, tokens))?;
+        let h = self.timed("add", || self.add(x, &o, len))?;
 
         // 2. feed-forward block
-        let n2 = self.rmsnorm(&h, &w.post_norm, tokens)?;
-        let gate = self.linear(&n2, &w.gate, HIDDEN, INNER, tokens)?;
-        let up = self.linear(&n2, &w.up, HIDDEN, INNER, tokens)?;
-        let mixed = self.silu_mul(&gate, &up, tokens * INNER)?;
-        let down = self.linear(&mixed, &w.down, INNER, HIDDEN, tokens)?;
-        self.add(&h, &down, len)
+        let n2 = self.timed("rmsnorm", || self.rmsnorm(&h, &w.post_norm, tokens))?;
+        let gate = self.timed("feed-forward", || self.linear(&n2, &w.gate, HIDDEN, INNER, tokens))?;
+        let up = self.timed("feed-forward", || self.linear(&n2, &w.up, HIDDEN, INNER, tokens))?;
+        let mixed = self.timed("feed-forward", || self.silu_mul(&gate, &up, tokens * INNER))?;
+        let down = self.timed("feed-forward", || self.linear(&mixed, &w.down, INNER, HIDDEN, tokens))?;
+        self.timed("add", || self.add(&h, &down, len))
     }
 
     fn append(&self, src: &Buf, dst: &mut Buf, offset: usize, len: usize) -> Result<(), DriverError> {

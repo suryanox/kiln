@@ -62,13 +62,15 @@ fn main() -> Res<()> {
             x = gpu.layer_cached(&x, layer, cache, past, tokens)?;
         }
         past = ids.len();
-        let x = gpu.rmsnorm(&x, &final_norm, tokens)?;
+        let x = gpu.timed("rmsnorm", || gpu.rmsnorm(&x, &final_norm, tokens))?;
 
         // score the vocabulary for the last token, take the best
-        let all = gpu.stream.clone_dtoh(&x)?;
-        let last = gpu.stream.clone_htod(&all[(tokens - 1) * HIDDEN..])?;
-        let logits = gpu.linear(&last, &output, HIDDEN, vocab, 1)?;
-        let logits = gpu.stream.clone_dtoh(&logits)?;
+        let all = gpu.timed("copy to CPU and back", || gpu.stream.clone_dtoh(&x))?;
+        let last = gpu.timed("copy to CPU and back", || {
+            gpu.stream.clone_htod(&all[(tokens - 1) * HIDDEN..])
+        })?;
+        let logits = gpu.timed("word scoring", || gpu.linear(&last, &output, HIDDEN, vocab, 1))?;
+        let logits = gpu.timed("copy to CPU and back", || gpu.stream.clone_dtoh(&logits))?;
         let next = (0..vocab)
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
             .unwrap() as u32;
@@ -76,6 +78,10 @@ fn main() -> Res<()> {
         // start timing after the first token, so the prompt and setup don't count
         if made == 1 {
             start = std::time::Instant::now();
+            // set KILN_PROFILE=1 to time each part from here on
+            if std::env::var("KILN_PROFILE").is_ok() {
+                gpu.profile.replace(Some(Default::default()));
+            }
         }
 
         if Some(next) == end {
@@ -95,6 +101,16 @@ fn main() -> Res<()> {
     let secs = start.elapsed().as_secs_f64();
     let timed = made - 1;
     println!("\n\n{timed} tokens in {secs:.2} s = {:.1} tokens/s", timed as f64 / secs);
+
+    if let Some(times) = gpu.profile.borrow().as_ref() {
+        let total: f64 = times.values().sum();
+        let mut parts: Vec<_> = times.iter().collect();
+        parts.sort_by(|a, b| b.1.total_cmp(a.1)); // slowest first
+        println!("\nwhere the time went:");
+        for (name, secs) in parts {
+            println!("{name:<22} {:>8.1} ms {:>5.1}%", secs * 1000.0, secs / total * 100.0);
+        }
+    }
 
     Ok(())
 }

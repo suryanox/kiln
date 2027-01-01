@@ -53,5 +53,7 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - Full model (30 layers): same next token as PyTorch (260) for 8 made-up token ids. Largest score difference 0.000025 (largest score 20.3306).
 - Text generation (greedy, no KV cache yet): 40 tokens in 1.90 s, 21.1 tokens/s on a Tesla T4 (single run).
 - KV cache: same text, 40 tokens in 0.26 s, 152.8 tokens/s (single run), 7.2× faster than without it.
+- llama.cpp baseline (commit d175e9b, f32, same model, Tesla T4): 263.58 ± 27.78 tokens/s generation (llama-bench tg40, 5 repeats).
+- Kiln with the same generation-only timing: 156.1 tokens/s (single run, 39 tokens), about 59% of llama.cpp.
 
 
