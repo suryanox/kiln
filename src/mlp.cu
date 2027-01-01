@@ -22,6 +22,22 @@ extern "C" __global__ void linear(int in_dim, int out_dim, const float* x, const
     if (t == 0) y[(size_t)token * out_dim + row] = part[0];
 }
 
+// Same sum as `linear`, but one warp (32 workers) per output number.
+// Warps can swap values directly, so no shared memory or waiting at barriers.
+extern "C" __global__ void linear_fast(int in_dim, int out_dim, const float* x, const float* w, float* y) {
+    int row = blockIdx.x;
+    int token = blockIdx.y;
+    int t = threadIdx.x; // 0..31, block_dim must be 32
+
+    float sum = 0.0f;
+    for (int col = t; col < in_dim; col += 32)
+        sum += x[(size_t)token * in_dim + col] * w[(size_t)row * in_dim + col];
+
+    for (int half = 16; half > 0; half /= 2)
+        sum += __shfl_down_sync(0xffffffff, sum, half);
+    if (t == 0) y[(size_t)token * out_dim + row] = sum;
+}
+
 // out = SiLU(gate) * up, one worker per number
 extern "C" __global__ void silu_mul(int n, const float* gate, const float* up, float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;

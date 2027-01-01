@@ -97,7 +97,7 @@ impl Gpu {
             rmsnorm: load(include_str!("rmsnorm.cu"), "rmsnorm")?,
             rope: load(include_str!("rope.cu"), "rope")?,
             attention: load(include_str!("attention.cu"), "attention")?,
-            linear: load(mlp, "linear")?,
+            linear: load(mlp, "linear_fast")?,
             silu_mul: load(mlp, "silu_mul")?,
             add: load(include_str!("add.cu"), "add")?,
             append: load(kv, "append")?,
@@ -239,7 +239,7 @@ impl Gpu {
         unsafe {
             self.stream.launch_builder(&self.linear)
                 .arg(&i).arg(&o).arg(x).arg(w).arg(&mut y)
-                .launch(grid(out_dim, tokens, 256))?;
+                .launch(grid(out_dim, tokens, 32))?;
         }
         Ok(y)
     }

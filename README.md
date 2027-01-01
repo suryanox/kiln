@@ -55,5 +55,6 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - KV cache: same text, 40 tokens in 0.26 s, 152.8 tokens/s (single run), 7.2× faster than without it.
 - llama.cpp baseline (commit d175e9b, f32, same model, Tesla T4): 263.58 ± 27.78 tokens/s generation (llama-bench tg40, 5 repeats).
 - Kiln with the same generation-only timing: 156.1 tokens/s (single run, 39 tokens), about 59% of llama.cpp.
+- Profile (39 tokens, syncing after each step): feed-forward 36.4%, q/k/v/o projections 23.0%, word scoring 8.6%, RMSNorm 8.3%, attention 5.4%.
 
 
