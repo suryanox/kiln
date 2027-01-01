@@ -59,7 +59,8 @@ fn main() -> Res<()> {
             .collect();
         let mut x = gpu.stream.clone_htod(&x_cpu)?;
         for (layer, cache) in layers.iter().zip(&mut caches) {
-            x = gpu.layer_cached(&x, layer, cache, past, tokens)?;
+            let next = gpu.layer_cached(&x, layer, cache, past, tokens)?;
+            gpu.recycle(std::mem::replace(&mut x, next));
         }
         past = ids.len();
         let x = gpu.timed("rmsnorm", || gpu.rmsnorm(&x, &final_norm, tokens))?;

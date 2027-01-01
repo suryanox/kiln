@@ -1,6 +1,6 @@
 // Shared code: the GPU kernels and one SmolLM2-135M layer.
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use cudarc::driver::{
@@ -91,6 +91,9 @@ pub struct Gpu {
     linear_i8: CudaFunction,
     gated_i8: CudaFunction,
     pub int8: bool, // set by KILN_INT8=1; decides how `weights` loads
+    // finished buffers, by length, waiting to be used again
+    pool: RefCell<HashMap<usize, Vec<Buf>>>,
+    reuse: bool, // off with KILN_NO_POOL=1, to compare
     // seconds spent per part, only filled while profiling is on
     pub profile: RefCell<Option<BTreeMap<&'static str, f64>>>,
 }
@@ -119,6 +122,8 @@ impl Gpu {
             linear_i8: load(mlp, "linear_i8")?,
             gated_i8: load(mlp, "gated_i8")?,
             int8: std::env::var("KILN_INT8").is_ok(),
+            pool: Default::default(),
+            reuse: std::env::var("KILN_NO_POOL").is_err(),
             profile: RefCell::new(None),
         })
     }
@@ -213,23 +218,45 @@ impl Gpu {
         let offset = past * KV_HEADS * DIM;
 
         // 1. attention block
+        // `recycle` hands a buffer back once the kernels reading it have been queued.
+        // The stream runs kernels in order, so a later write cannot overtake those reads.
         let n1 = self.timed("rmsnorm", || self.rmsnorm(x, &w.input_norm, tokens))?;
-        let q = self.timed("q k v o projections", || self.linear(&n1, &w.q, HIDDEN, HEADS * DIM, tokens))?;
-        let k = self.timed("q k v o projections", || self.linear(&n1, &w.k, HIDDEN, KV_HEADS * DIM, tokens))?;
+        let q_raw = self.timed("q k v o projections", || self.linear(&n1, &w.q, HIDDEN, HEADS * DIM, tokens))?;
+        let k_raw = self.timed("q k v o projections", || self.linear(&n1, &w.k, HIDDEN, KV_HEADS * DIM, tokens))?;
         let v = self.timed("q k v o projections", || self.linear(&n1, &w.v, HIDDEN, KV_HEADS * DIM, tokens))?;
-        let q = self.timed("rope", || self.rope_at(&q, past, HEADS, tokens))?;
-        let k = self.timed("rope", || self.rope_at(&k, past, KV_HEADS, tokens))?;
+        self.recycle(n1);
+        let q = self.timed("rope", || self.rope_at(&q_raw, past, HEADS, tokens))?;
+        let k = self.timed("rope", || self.rope_at(&k_raw, past, KV_HEADS, tokens))?;
+        self.recycle(q_raw);
+        self.recycle(k_raw);
         self.timed("cache append", || self.append(&k, &mut cache.k, offset, kv_len))?;
         self.timed("cache append", || self.append(&v, &mut cache.v, offset, kv_len))?;
+        self.recycle(k);
+        self.recycle(v);
         let a = self.timed("attention", || self.attention_at(&q, cache, past, tokens))?;
+        self.recycle(q);
         let o = self.timed("q k v o projections", || self.linear(&a, &w.o, HIDDEN, HIDDEN, tokens))?;
+        self.recycle(a);
         // residual add and the next norm share one launch
         let (h, n2) = self.timed("add + rmsnorm", || self.add_norm(x, &o, &w.post_norm, tokens))?;
+        self.recycle(o);
 
         // 2. feed-forward block
         let mixed = self.timed("feed-forward", || self.gated(&n2, &w.gate, &w.up, tokens))?;
+        self.recycle(n2);
         let down = self.timed("feed-forward", || self.linear(&mixed, &w.down, INNER, HIDDEN, tokens))?;
-        self.timed("add", || self.add(&h, &down, len))
+        self.recycle(mixed);
+        let out = self.timed("add", || self.add(&h, &down, len))?;
+        self.recycle(h);
+        self.recycle(down);
+        Ok(out)
+    }
+
+    // keep a finished buffer for the next `scratch` of the same length
+    pub fn recycle(&self, buf: Buf) {
+        if self.reuse {
+            self.pool.borrow_mut().entry(buf.len()).or_default().push(buf);
+        }
     }
 
     // returns (a + b, RMSNorm(a + b))
@@ -301,6 +328,9 @@ impl Gpu {
 
     // an output buffer without zero-filling: only for kernels that write every element
     fn scratch(&self, len: usize) -> Result<Buf, DriverError> {
+        if let Some(buf) = self.pool.borrow_mut().get_mut(&len).and_then(Vec::pop) {
+            return Ok(buf);
+        }
         unsafe { self.stream.alloc::<f32>(len) }
     }
 
