@@ -62,5 +62,7 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - Merged gate, up and SiLU into one kernel: same text, 244.6 tokens/s (single run), up from 197.4, about 93% of llama.cpp.
 - Fused residual add with the next RMSNorm: no measurable gain. Same-session A/B, five runs each: median 276.7 tokens/s before (242.7 to 280.1) and 252.2 after (242.4 to 286.6). Runs swing between about 245 and 285 tokens/s, more than the effect being measured, so the earlier jump from 244.6 was not due to this change.
 - Optional int8 weights (`KILN_INT8=1`, per-row scales): median 405.6 tokens/s against 246.1 for f32 over five alternating runs each (271.6 to 410.2, and 230.3 to 285.9), about 1.65×. On the 8-token check the next token still matches PyTorch (260), but the largest score difference rises to 0.601 (largest score 20.33), from 0.000025 with f32. The generated text differs from f32. Not comparable with the llama.cpp figure, which is f32.
+- int8 accuracy on 323 tokens of `eval.txt`, same input to every version: full int8 picks the same next token as f32 310/323 times (96.0%), loss 2.7695 against 2.7633. Keeping word scoring in f32 gives 313/323 (96.9%), loss 2.7662. One small text, so a first estimate.
+- int8 profile (39 tokens, syncing after each step): q/k/v/o projections 26.1%, feed-forward 20.2%, RoPE 11.0%, attention 9.1%, cache append 8.6%, RMSNorm 7.7%, add + RMSNorm 7.1%, add 5.1%, word scoring 3.7%, CPU copies 1.5%. The profiled run was 133.7 tokens/s, so syncing itself is a large part of these times.
 
 
