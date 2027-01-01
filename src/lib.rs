@@ -211,7 +211,7 @@ impl Gpu {
     }
 
     fn rope_at(&self, x: &Buf, past: usize, heads: usize, tokens: usize) -> Result<Buf, DriverError> {
-        let mut y = self.stream.alloc_zeros::<f32>(tokens * heads * DIM)?;
+        let mut y = self.scratch(tokens * heads * DIM)?;
         let (first, h, dim, theta) = (past as i32, heads as i32, DIM as i32, THETA);
         unsafe {
             self.stream.launch_builder(&self.rope_at)
@@ -222,7 +222,7 @@ impl Gpu {
     }
 
     fn attention_at(&self, q: &Buf, cache: &Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {
-        let mut out = self.stream.alloc_zeros::<f32>(tokens * HIDDEN)?;
+        let mut out = self.scratch(tokens * HIDDEN)?;
         let (first, heads, kv_heads, dim) = (past as i32, HEADS as i32, KV_HEADS as i32, DIM as i32);
         unsafe {
             self.stream.launch_builder(&self.attention_at)
@@ -233,8 +233,13 @@ impl Gpu {
         Ok(out)
     }
 
+    // an output buffer without zero-filling: only for kernels that write every element
+    fn scratch(&self, len: usize) -> Result<Buf, DriverError> {
+        unsafe { self.stream.alloc::<f32>(len) }
+    }
+
     pub fn linear(&self, x: &Buf, w: &Buf, in_dim: usize, out_dim: usize, tokens: usize) -> Result<Buf, DriverError> {
-        let mut y = self.stream.alloc_zeros::<f32>(tokens * out_dim)?;
+        let mut y = self.scratch(tokens * out_dim)?;
         let (i, o) = (in_dim as i32, out_dim as i32);
         unsafe {
             self.stream.launch_builder(&self.linear)
@@ -245,7 +250,7 @@ impl Gpu {
     }
 
     pub fn rmsnorm(&self, x: &Buf, w: &Buf, tokens: usize) -> Result<Buf, DriverError> {
-        let mut y = self.stream.alloc_zeros::<f32>(tokens * HIDDEN)?;
+        let mut y = self.scratch(tokens * HIDDEN)?;
         let (dim, eps) = (HIDDEN as i32, EPS);
         unsafe {
             self.stream.launch_builder(&self.rmsnorm)
@@ -256,7 +261,7 @@ impl Gpu {
     }
 
     fn rope(&self, x: &Buf, heads: usize, tokens: usize) -> Result<Buf, DriverError> {
-        let mut y = self.stream.alloc_zeros::<f32>(tokens * heads * DIM)?;
+        let mut y = self.scratch(tokens * heads * DIM)?;
         let (h, dim, theta) = (heads as i32, DIM as i32, THETA);
         unsafe {
             self.stream.launch_builder(&self.rope)
@@ -267,7 +272,7 @@ impl Gpu {
     }
 
     fn attention(&self, q: &Buf, k: &Buf, v: &Buf, tokens: usize) -> Result<Buf, DriverError> {
-        let mut out = self.stream.alloc_zeros::<f32>(tokens * HIDDEN)?;
+        let mut out = self.scratch(tokens * HIDDEN)?;
         let (heads, kv_heads, dim) = (HEADS as i32, KV_HEADS as i32, DIM as i32);
         unsafe {
             self.stream.launch_builder(&self.attention)
@@ -278,7 +283,7 @@ impl Gpu {
     }
 
     fn silu_mul(&self, gate: &Buf, up: &Buf, len: usize) -> Result<Buf, DriverError> {
-        let mut out = self.stream.alloc_zeros::<f32>(len)?;
+        let mut out = self.scratch(len)?;
         let n = len as i32;
         unsafe {
             self.stream.launch_builder(&self.silu_mul)
@@ -289,7 +294,7 @@ impl Gpu {
     }
 
     fn add(&self, a: &Buf, b: &Buf, len: usize) -> Result<Buf, DriverError> {
-        let mut out = self.stream.alloc_zeros::<f32>(len)?;
+        let mut out = self.scratch(len)?;
         let n = len as i32;
         unsafe {
             self.stream.launch_builder(&self.add)
