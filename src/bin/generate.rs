@@ -48,6 +48,10 @@ fn main() -> Res<()> {
         .collect::<Res<Vec<_>>>()?;
     let mut past = 0;
 
+    // set KILN_TIMING=1 to split each token's layers into CPU queuing and GPU finishing
+    let timing = std::env::var("KILN_TIMING").is_ok();
+    let (mut queue_secs, mut wait_secs) = (0.0, 0.0);
+
     for _ in 0..NEW_TOKENS {
         // only the tokens the model hasn't seen: the prompt first, then one at a time
         let new = &ids[past..];
@@ -58,9 +62,17 @@ fn main() -> Res<()> {
             .flat_map(|id| embed[id * HIDDEN..(id + 1) * HIDDEN].iter().copied())
             .collect();
         let mut x = gpu.stream.clone_htod(&x_cpu)?;
+        let queue_start = std::time::Instant::now();
         for (layer, cache) in layers.iter().zip(&mut caches) {
             let next = gpu.layer_cached(&x, layer, cache, past, tokens)?;
             gpu.recycle(std::mem::replace(&mut x, next));
+        }
+        // skip the first pass: it runs the whole prompt
+        if timing && made > 0 {
+            let queued = queue_start.elapsed().as_secs_f64();
+            gpu.stream.synchronize()?;
+            queue_secs += queued;
+            wait_secs += queue_start.elapsed().as_secs_f64() - queued;
         }
         past = ids.len();
         let x = gpu.timed("rmsnorm", || gpu.rmsnorm(&x, &final_norm, tokens))?;
@@ -102,6 +114,15 @@ fn main() -> Res<()> {
     let secs = start.elapsed().as_secs_f64();
     let timed = made - 1;
     println!("\n\n{timed} tokens in {secs:.2} s = {:.1} tokens/s", timed as f64 / secs);
+    if timing {
+        let ms = 1000.0 / timed as f64; // total seconds -> ms per token
+        println!(
+            "layers per token: CPU queuing {:.3} ms, then waiting for GPU {:.3} ms (whole token {:.3} ms)",
+            queue_secs * ms,
+            wait_secs * ms,
+            secs * ms
+        );
+    }
 
     if let Some(times) = gpu.profile.borrow().as_ref() {
         let total: f64 = times.values().sum();
