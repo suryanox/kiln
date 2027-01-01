@@ -90,6 +90,8 @@ pub struct Gpu {
     add_rmsnorm: CudaFunction,
     linear_i8: CudaFunction,
     gated_i8: CudaFunction,
+    qkv_f32: CudaFunction,
+    qkv_i8: CudaFunction,
     pub int8: bool, // set by KILN_INT8=1; decides how `weights` loads
     // finished buffers, by length, waiting to be used again
     pool: RefCell<HashMap<usize, Vec<Buf>>>,
@@ -121,6 +123,8 @@ impl Gpu {
             add_rmsnorm: load(include_str!("rmsnorm.cu"), "add_rmsnorm")?,
             linear_i8: load(mlp, "linear_i8")?,
             gated_i8: load(mlp, "gated_i8")?,
+            qkv_f32: load(mlp, "qkv_f32")?,
+            qkv_i8: load(mlp, "qkv_i8")?,
             int8: std::env::var("KILN_INT8").is_ok(),
             pool: Default::default(),
             reuse: std::env::var("KILN_NO_POOL").is_err(),
@@ -221,9 +225,7 @@ impl Gpu {
         // `recycle` hands a buffer back once the kernels reading it have been queued.
         // The stream runs kernels in order, so a later write cannot overtake those reads.
         let n1 = self.timed("rmsnorm", || self.rmsnorm(x, &w.input_norm, tokens))?;
-        let q_raw = self.timed("q k v o projections", || self.linear(&n1, &w.q, HIDDEN, HEADS * DIM, tokens))?;
-        let k_raw = self.timed("q k v o projections", || self.linear(&n1, &w.k, HIDDEN, KV_HEADS * DIM, tokens))?;
-        let v = self.timed("q k v o projections", || self.linear(&n1, &w.v, HIDDEN, KV_HEADS * DIM, tokens))?;
+        let (q_raw, k_raw, v) = self.timed("q k v o projections", || self.qkv(&n1, w, tokens))?;
         self.recycle(n1);
         let q = self.timed("rope", || self.rope_at(&q_raw, past, HEADS, tokens))?;
         let k = self.timed("rope", || self.rope_at(&k_raw, past, KV_HEADS, tokens))?;
@@ -270,6 +272,38 @@ impl Gpu {
                 .launch(grid(tokens, 1, 256))?;
         }
         Ok((h, y))
+    }
+
+    fn qkv(&self, x: &Buf, w: &Layer, tokens: usize) -> Result<(Buf, Buf, Buf), DriverError> {
+        let (q_dim, kv_dim) = (HEADS * DIM, KV_HEADS * DIM);
+        let mut q = self.scratch(tokens * q_dim)?;
+        let mut k = self.scratch(tokens * kv_dim)?;
+        let mut v = self.scratch(tokens * kv_dim)?;
+        let (i, qd, kvd) = (HIDDEN as i32, q_dim as i32, kv_dim as i32);
+        let cfg = grid(q_dim + 2 * kv_dim, tokens, 32);
+        match (&w.q, &w.k, &w.v) {
+            (Weights::F32(qw), Weights::F32(kw), Weights::F32(vw)) => unsafe {
+                self.stream.launch_builder(&self.qkv_f32)
+                    .arg(&i).arg(&qd).arg(&kvd).arg(x)
+                    .arg(qw).arg(kw).arg(vw)
+                    .arg(&mut q).arg(&mut k).arg(&mut v)
+                    .launch(cfg)?;
+            },
+            (
+                Weights::I8 { w: qw, scale: qs },
+                Weights::I8 { w: kw, scale: ks },
+                Weights::I8 { w: vw, scale: vs },
+            ) => unsafe {
+                self.stream.launch_builder(&self.qkv_i8)
+                    .arg(&i).arg(&qd).arg(&kvd).arg(x)
+                    .arg(qw).arg(kw).arg(vw)
+                    .arg(qs).arg(ks).arg(vs)
+                    .arg(&mut q).arg(&mut k).arg(&mut v)
+                    .launch(cfg)?;
+            },
+            _ => unreachable!("q, k and v are always loaded the same way"),
+        }
+        Ok((q, k, v))
     }
 
     fn append(&self, src: &Buf, dst: &mut Buf, offset: usize, len: usize) -> Result<(), DriverError> {

@@ -103,6 +103,57 @@ extern "C" __global__ void gated_i8(int in_dim, int out_dim, const float* x,
     }
 }
 
+template <typename W>
+__device__ float dot_row(int in_dim, const float* x, const W* w) {
+    float sum = 0.0f;
+    for (int col = threadIdx.x; col < in_dim; col += 32)
+        sum += x[col] * (float)w[col];
+    for (int half = 16; half > 0; half /= 2)
+        sum += __shfl_down_sync(0xffffffff, sum, half);
+    return sum;
+}
+
+extern "C" __global__ void qkv_f32(int in_dim, int q_dim, int kv_dim, const float* x,
+                                   const float* qw, const float* kw, const float* vw,
+                                   float* q, float* k, float* v) {
+    int row = blockIdx.x;
+    int token = blockIdx.y;
+    const float* w = qw;
+    float* out = q;
+    int dim = q_dim;
+    if (row >= q_dim) {
+        row -= q_dim;
+        w = row < kv_dim ? kw : vw;
+        out = row < kv_dim ? k : v;
+        row %= kv_dim;
+        dim = kv_dim;
+    }
+    float sum = dot_row(in_dim, x + (size_t)token * in_dim, w + (size_t)row * in_dim);
+    if (threadIdx.x == 0) out[(size_t)token * dim + row] = sum;
+}
+
+extern "C" __global__ void qkv_i8(int in_dim, int q_dim, int kv_dim, const float* x,
+                                  const signed char* qw, const signed char* kw, const signed char* vw,
+                                  const float* qs, const float* ks, const float* vs,
+                                  float* q, float* k, float* v) {
+    int row = blockIdx.x;
+    int token = blockIdx.y;
+    const signed char* w = qw;
+    const float* scale = qs;
+    float* out = q;
+    int dim = q_dim;
+    if (row >= q_dim) {
+        row -= q_dim;
+        w = row < kv_dim ? kw : vw;
+        scale = row < kv_dim ? ks : vs;
+        out = row < kv_dim ? k : v;
+        row %= kv_dim;
+        dim = kv_dim;
+    }
+    float sum = dot_row(in_dim, x + (size_t)token * in_dim, w + (size_t)row * in_dim);
+    if (threadIdx.x == 0) out[(size_t)token * dim + row] = sum * scale[row];
+}
+
 // out = SiLU(gate) * up, one worker per number
 extern "C" __global__ void silu_mul(int n, const float* gate, const float* up, float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
