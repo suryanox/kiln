@@ -59,5 +59,7 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - Faster linear kernel (32 threads per output, warp shuffle): same text, 178.5 tokens/s (single run), up from 156.1, about 68% of llama.cpp.
 - No zero-filling of output buffers: same text, 197.4 tokens/s (single run), about 75% of llama.cpp.
 - Second profile: even tiny steps cost about 9-12 µs per kernel (add, cache append, RoPE), which suggests launch and wait overhead matters a lot. There are about 17 kernel launches per layer.
+- Merged gate, up and SiLU into one kernel: same text, 244.6 tokens/s (single run), up from 197.4, about 93% of llama.cpp.
+- Fused residual add with the next RMSNorm: no measurable gain. Same-session A/B, five runs each: median 276.7 tokens/s before (242.7 to 280.1) and 252.2 after (242.4 to 286.6). Runs swing between about 245 and 285 tokens/s, more than the effect being measured, so the earlier jump from 244.6 was not due to this change.
 
 

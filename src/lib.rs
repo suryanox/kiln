@@ -47,17 +47,23 @@ pub fn values(model: &SafeTensors, name: &str) -> Res<Vec<f32>> {
     })
 }
 
+// one weight matrix on the GPU: plain f32, or int8 with one scale per row
+pub enum Weights {
+    F32(Buf),
+    I8 { w: CudaSlice<i8>, scale: Buf },
+}
+
 // the weights of one layer, already on the GPU
 pub struct Layer {
     input_norm: Buf,
-    q: Buf,
-    k: Buf,
-    v: Buf,
-    o: Buf,
+    q: Weights,
+    k: Weights,
+    v: Weights,
+    o: Weights,
     post_norm: Buf,
-    gate: Buf,
-    up: Buf,
-    down: Buf,
+    gate: Weights,
+    up: Weights,
+    down: Weights,
 }
 
 fn grid(x: usize, y: usize, block: u32) -> LaunchConfig {
@@ -82,6 +88,9 @@ pub struct Gpu {
     attention_at: CudaFunction,
     gated: CudaFunction,
     add_rmsnorm: CudaFunction,
+    linear_i8: CudaFunction,
+    gated_i8: CudaFunction,
+    int8: bool, // set by KILN_INT8=1
     // seconds spent per part, only filled while profiling is on
     pub profile: RefCell<Option<BTreeMap<&'static str, f64>>>,
 }
@@ -107,25 +116,46 @@ impl Gpu {
             attention_at: load(kv, "attention_at")?,
             gated: load(mlp, "gated")?,
             add_rmsnorm: load(include_str!("rmsnorm.cu"), "add_rmsnorm")?,
+            linear_i8: load(mlp, "linear_i8")?,
+            gated_i8: load(mlp, "gated_i8")?,
+            int8: std::env::var("KILN_INT8").is_ok(),
             profile: RefCell::new(None),
         })
     }
 
     pub fn load_layer(&self, model: &SafeTensors, n: usize) -> Res<Layer> {
-        let w = |name: &str| -> Res<Buf> {
-            let data = values(model, &format!("model.layers.{n}.{name}.weight"))?;
-            Ok(self.stream.clone_htod(&data)?)
-        };
+        let read = |name: &str| values(model, &format!("model.layers.{n}.{name}.weight"));
+        let norm = |name: &str| -> Res<Buf> { Ok(self.stream.clone_htod(&read(name)?)?) };
+        let w = |name: &str, in_dim: usize| -> Res<Weights> { self.weights(&read(name)?, in_dim) };
         Ok(Layer {
-            input_norm: w("input_layernorm")?,
-            q: w("self_attn.q_proj")?,
-            k: w("self_attn.k_proj")?,
-            v: w("self_attn.v_proj")?,
-            o: w("self_attn.o_proj")?,
-            post_norm: w("post_attention_layernorm")?,
-            gate: w("mlp.gate_proj")?,
-            up: w("mlp.up_proj")?,
-            down: w("mlp.down_proj")?,
+            input_norm: norm("input_layernorm")?,
+            q: w("self_attn.q_proj", HIDDEN)?,
+            k: w("self_attn.k_proj", HIDDEN)?,
+            v: w("self_attn.v_proj", HIDDEN)?,
+            o: w("self_attn.o_proj", HIDDEN)?,
+            post_norm: norm("post_attention_layernorm")?,
+            gate: w("mlp.gate_proj", HIDDEN)?,
+            up: w("mlp.up_proj", HIDDEN)?,
+            down: w("mlp.down_proj", INNER)?,
+        })
+    }
+
+    // copy a matrix to the GPU, quantizing it first if int8 is on
+    pub fn weights(&self, data: &[f32], in_dim: usize) -> Res<Weights> {
+        if !self.int8 {
+            return Ok(Weights::F32(self.stream.clone_htod(data)?));
+        }
+        let mut q = Vec::with_capacity(data.len());
+        let mut scales = Vec::with_capacity(data.len() / in_dim);
+        for row in data.chunks(in_dim) {
+            let biggest = row.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let scale = if biggest == 0.0 { 1.0 } else { biggest / 127.0 };
+            q.extend(row.iter().map(|v| (v / scale).round() as i8));
+            scales.push(scale);
+        }
+        Ok(Weights::I8 {
+            w: self.stream.clone_htod(&q)?,
+            scale: self.stream.clone_htod(&scales)?,
         })
     }
 
@@ -249,13 +279,22 @@ impl Gpu {
     }
 
     // the first half of the feed-forward block in a single launch
-    fn gated(&self, x: &Buf, gate_w: &Buf, up_w: &Buf, tokens: usize) -> Result<Buf, DriverError> {
+    fn gated(&self, x: &Buf, gate_w: &Weights, up_w: &Weights, tokens: usize) -> Result<Buf, DriverError> {
         let mut out = self.scratch(tokens * INNER)?;
         let (i, o) = (HIDDEN as i32, INNER as i32);
-        unsafe {
-            self.stream.launch_builder(&self.gated)
-                .arg(&i).arg(&o).arg(x).arg(gate_w).arg(up_w).arg(&mut out)
-                .launch(grid(INNER, tokens, 32))?;
+        let cfg = grid(INNER, tokens, 32);
+        match (gate_w, up_w) {
+            (Weights::F32(g), Weights::F32(u)) => unsafe {
+                self.stream.launch_builder(&self.gated)
+                    .arg(&i).arg(&o).arg(x).arg(g).arg(u).arg(&mut out)
+                    .launch(cfg)?;
+            },
+            (Weights::I8 { w: g, scale: gs }, Weights::I8 { w: u, scale: us }) => unsafe {
+                self.stream.launch_builder(&self.gated_i8)
+                    .arg(&i).arg(&o).arg(x).arg(g).arg(gs).arg(u).arg(us).arg(&mut out)
+                    .launch(cfg)?;
+            },
+            _ => unreachable!("gate and up are always loaded the same way"),
         }
         Ok(out)
     }
@@ -265,13 +304,21 @@ impl Gpu {
         unsafe { self.stream.alloc::<f32>(len) }
     }
 
-    pub fn linear(&self, x: &Buf, w: &Buf, in_dim: usize, out_dim: usize, tokens: usize) -> Result<Buf, DriverError> {
+    pub fn linear(&self, x: &Buf, w: &Weights, in_dim: usize, out_dim: usize, tokens: usize) -> Result<Buf, DriverError> {
         let mut y = self.scratch(tokens * out_dim)?;
         let (i, o) = (in_dim as i32, out_dim as i32);
-        unsafe {
-            self.stream.launch_builder(&self.linear)
-                .arg(&i).arg(&o).arg(x).arg(w).arg(&mut y)
-                .launch(grid(out_dim, tokens, 32))?;
+        let cfg = grid(out_dim, tokens, 32);
+        match w {
+            Weights::F32(w) => unsafe {
+                self.stream.launch_builder(&self.linear)
+                    .arg(&i).arg(&o).arg(x).arg(w).arg(&mut y)
+                    .launch(cfg)?;
+            },
+            Weights::I8 { w, scale } => unsafe {
+                self.stream.launch_builder(&self.linear_i8)
+                    .arg(&i).arg(&o).arg(x).arg(w).arg(scale).arg(&mut y)
+                    .launch(cfg)?;
+            },
         }
         Ok(y)
     }

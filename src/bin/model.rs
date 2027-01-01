@@ -17,7 +17,7 @@ fn main() -> Res<()> {
         .collect::<Res<Vec<_>>>()?;
     let final_norm = gpu.stream.clone_htod(&values(&model, "model.norm.weight")?)?;
     // SmolLM2 reuses the embedding table as its output layer
-    let output = gpu.stream.clone_htod(&embed)?;
+    let output = gpu.weights(&embed, HIDDEN)?;
 
     // made-up token ids, until we add the tokenizer
     let ids: [usize; 8] = [504, 2766, 281, 7042, 314, 260, 4649, 28];

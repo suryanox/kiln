@@ -26,7 +26,7 @@ fn main() -> Res<()> {
         .map(|n| gpu.load_layer(&model, n))
         .collect::<Res<Vec<_>>>()?;
     let final_norm = gpu.stream.clone_htod(&values(&model, "model.norm.weight")?)?;
-    let output = gpu.stream.clone_htod(&embed)?;
+    let output = gpu.weights(&embed, HIDDEN)?;
 
     // words -> token ids
     let encoded = tokenizer.encode(prompt.as_str(), false).map_err(|e| e.to_string())?;
