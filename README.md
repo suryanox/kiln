@@ -66,5 +66,7 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - int8 profile (39 tokens, syncing after each step): q/k/v/o projections 26.1%, feed-forward 20.2%, RoPE 11.0%, attention 9.1%, cache append 8.6%, RMSNorm 7.7%, add + RMSNorm 7.1%, add 5.1%, word scoring 3.7%, CPU copies 1.5%. The profiled run was 133.7 tokens/s, so syncing itself is a large part of these times.
 - Allocate and free, idle GPU: 2.42 µs for 576 floats, 1.75 µs for 1536.
 - Buffer reuse (int8, same text): faster in all five alternating pairs. Median 457.8 tokens/s with the pool against 318.2 without (`KILN_NO_POOL=1`), but runs vary widely (272.2 to 462.0 and 262.7 to 395.5). The faster runs suggest about 459 against 392, roughly 0.37 ms saved per token.
+- CPU queuing vs GPU wait (int8 with pool, eight runs, 2 CPU cores): queuing the 30 layers took 1.17 to 1.25 ms per token in seven runs (1.74 in one). The wait after queuing ranged from 0.56 to 2.29 ms, and whole-token time from 2.20 to 3.99 ms mostly followed it. So the run-to-run swing is mainly on the GPU side of this split, not in CPU queuing. Cause not yet known.
+- GPU clock log (six runs): slower runs had lower SM clocks (about 630 to 810 MHz at 3.84 ms per token, 1590 MHz at 2.21 ms), while the memory clock stayed at 5000 MHz. This points to SM clock ramp-up as the main cause of the swings, and suggests int8 decoding now depends on more than memory bandwidth.
 
 
