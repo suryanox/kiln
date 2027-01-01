@@ -57,5 +57,7 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - Kiln with the same generation-only timing: 156.1 tokens/s (single run, 39 tokens), about 59% of llama.cpp.
 - Profile (39 tokens, syncing after each step): feed-forward 36.4%, q/k/v/o projections 23.0%, word scoring 8.6%, RMSNorm 8.3%, attention 5.4%.
 - Faster linear kernel (32 threads per output, warp shuffle): same text, 178.5 tokens/s (single run), up from 156.1, about 68% of llama.cpp.
+- No zero-filling of output buffers: same text, 197.4 tokens/s (single run), about 75% of llama.cpp.
+- Second profile: even tiny steps cost about 9-12 µs per kernel (add, cache append, RoPE), which suggests launch and wait overhead matters a lot. There are about 17 kernel launches per layer.
 
 

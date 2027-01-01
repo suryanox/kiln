@@ -80,6 +80,7 @@ pub struct Gpu {
     append: CudaFunction,
     rope_at: CudaFunction,
     attention_at: CudaFunction,
+    gated: CudaFunction,
     // seconds spent per part, only filled while profiling is on
     pub profile: RefCell<Option<BTreeMap<&'static str, f64>>>,
 }
@@ -103,6 +104,7 @@ impl Gpu {
             append: load(kv, "append")?,
             rope_at: load(kv, "rope_at")?,
             attention_at: load(kv, "attention_at")?,
+            gated: load(mlp, "gated")?,
             profile: RefCell::new(None),
         })
     }
@@ -193,9 +195,7 @@ impl Gpu {
 
         // 2. feed-forward block
         let n2 = self.timed("rmsnorm", || self.rmsnorm(&h, &w.post_norm, tokens))?;
-        let gate = self.timed("feed-forward", || self.linear(&n2, &w.gate, HIDDEN, INNER, tokens))?;
-        let up = self.timed("feed-forward", || self.linear(&n2, &w.up, HIDDEN, INNER, tokens))?;
-        let mixed = self.timed("feed-forward", || self.silu_mul(&gate, &up, tokens * INNER))?;
+        let mixed = self.timed("feed-forward", || self.gated(&n2, &w.gate, &w.up, tokens))?;
         let down = self.timed("feed-forward", || self.linear(&mixed, &w.down, INNER, HIDDEN, tokens))?;
         self.timed("add", || self.add(&h, &down, len))
     }
@@ -229,6 +229,18 @@ impl Gpu {
                 .arg(&first).arg(&heads).arg(&kv_heads).arg(&dim)
                 .arg(q).arg(&cache.k).arg(&cache.v).arg(&mut out)
                 .launch(grid(HEADS, tokens, 256))?;
+        }
+        Ok(out)
+    }
+
+    // the first half of the feed-forward block in a single launch
+    fn gated(&self, x: &Buf, gate_w: &Buf, up_w: &Buf, tokens: usize) -> Result<Buf, DriverError> {
+        let mut out = self.scratch(tokens * INNER)?;
+        let (i, o) = (HIDDEN as i32, INNER as i32);
+        unsafe {
+            self.stream.launch_builder(&self.gated)
+                .arg(&i).arg(&o).arg(x).arg(gate_w).arg(up_w).arg(&mut out)
+                .launch(grid(INNER, tokens, 32))?;
         }
         Ok(out)
     }

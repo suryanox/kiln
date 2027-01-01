@@ -38,6 +38,28 @@ extern "C" __global__ void linear_fast(int in_dim, int out_dim, const float* x, 
     if (t == 0) y[(size_t)token * out_dim + row] = sum;
 }
 
+// gate, up and SiLU in one launch: out = SiLU(x * gate_w^T) * (x * up_w^T)
+// One warp (32 workers) per output number.
+extern "C" __global__ void gated(int in_dim, int out_dim, const float* x,
+                                 const float* gate_w, const float* up_w, float* out) {
+    int row = blockIdx.x;
+    int token = blockIdx.y;
+    int t = threadIdx.x; // 0..31, block_dim must be 32
+
+    float gate = 0.0f, up = 0.0f;
+    for (int col = t; col < in_dim; col += 32) {
+        float v = x[(size_t)token * in_dim + col];
+        gate += v * gate_w[(size_t)row * in_dim + col];
+        up += v * up_w[(size_t)row * in_dim + col];
+    }
+
+    for (int half = 16; half > 0; half /= 2) {
+        gate += __shfl_down_sync(0xffffffff, gate, half);
+        up += __shfl_down_sync(0xffffffff, up, half);
+    }
+    if (t == 0) out[(size_t)token * out_dim + row] = gate / (1.0f + expf(-gate)) * up;
+}
+
 // out = SiLU(gate) * up, one worker per number
 extern "C" __global__ void silu_mul(int n, const float* gate, const float* up, float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
