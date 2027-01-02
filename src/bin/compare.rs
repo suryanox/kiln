@@ -1,23 +1,18 @@
-// How much accuracy does int8 cost? Every version reads the same real text,
-// and at each position we compare its next-token prediction with f32's.
 // Usage: cargo run --release --bin compare -- eval.txt
-use kiln::{Gpu, HIDDEN, LAYERS, MAX_TOKENS, Res, Weights, values};
+use kiln::{Gpu, HIDDEN, LAYERS, MAX_TOKENS, Precision, Res, Weights, values};
 use safetensors::SafeTensors;
 use tokenizers::Tokenizer;
 
-// run all tokens through every layer and the final norm
 fn hidden(gpu: &Gpu, model: &SafeTensors, x_cpu: &[f32], tokens: usize) -> Res<kiln::Buf> {
     let final_norm = gpu.stream.clone_htod(&values(model, "model.norm.weight")?)?;
     let mut x = gpu.stream.clone_htod(x_cpu)?;
     for n in 0..LAYERS {
-        // one layer on the GPU at a time; dropped before the next is loaded
         let layer = gpu.load_layer(model, n)?;
         x = gpu.layer(&x, &layer, tokens)?;
     }
     Ok(gpu.rmsnorm(&x, &final_norm, tokens)?)
 }
 
-// score every word at every position
 fn score(gpu: &Gpu, x: &kiln::Buf, output: &Weights, vocab: usize, tokens: usize) -> Res<Vec<f32>> {
     let logits = gpu.linear(x, output, HIDDEN, vocab, tokens)?;
     Ok(gpu.stream.clone_dtoh(&logits)?)
@@ -27,7 +22,6 @@ fn best(row: &[f32]) -> usize {
     (0..row.len()).max_by(|&a, &b| row[a].total_cmp(&row[b])).unwrap()
 }
 
-// average surprise at the token that really came next (lower is better)
 fn loss(logits: &[f32], ids: &[usize], vocab: usize) -> f64 {
     let mut total = 0.0;
     for (row, &next) in logits.chunks(vocab).zip(&ids[1..]) {
@@ -73,14 +67,17 @@ fn main() -> Res<()> {
         .flat_map(|&id| embed[id * HIDDEN..(id + 1) * HIDDEN].iter().copied())
         .collect();
 
-    // f32 is the reference
-    gpu.int8 = false;
+    gpu.precision = Precision::F32;
     let output_f32 = gpu.weights(&embed, HIDDEN)?;
     let x = hidden(&gpu, &model, &x_cpu, tokens)?;
     let reference = score(&gpu, &x, &output_f32, vocab, tokens)?;
 
-    // int8 layers, scored with int8 and then with f32 word scoring
-    gpu.int8 = true;
+    gpu.precision = Precision::F16;
+    let output_f16 = gpu.weights(&embed, HIDDEN)?;
+    let x = hidden(&gpu, &model, &x_cpu, tokens)?;
+    let all_f16 = score(&gpu, &x, &output_f16, vocab, tokens)?;
+
+    gpu.precision = Precision::Int8;
     let output_i8 = gpu.weights(&embed, HIDDEN)?;
     let x = hidden(&gpu, &model, &x_cpu, tokens)?;
     let all_i8 = score(&gpu, &x, &output_i8, vocab, tokens)?;
@@ -88,6 +85,7 @@ fn main() -> Res<()> {
 
     println!("{tokens} tokens");
     report("f32", &reference, &reference, &ids, vocab);
+    report("fp16", &all_f16, &reference, &ids, vocab);
     report("int8", &all_i8, &reference, &ids, vocab);
     report("int8, f32 scoring", &f32_scoring, &reference, &ids, vocab);
 

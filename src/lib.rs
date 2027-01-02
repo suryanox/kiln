@@ -1,4 +1,3 @@
-// Shared code: the GPU kernels and one SmolLM2-135M layer.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -8,31 +7,30 @@ use cudarc::driver::{
     PushKernelArg, sys,
 };
 use cudarc::nvrtc::compile_ptx;
+use half::f16;
 use safetensors::{Dtype, SafeTensors};
 
-pub const HIDDEN: usize = 576; // hidden_size
-pub const INNER: usize = 1536; // intermediate_size
-pub const HEADS: usize = 9; // num_attention_heads
-pub const KV_HEADS: usize = 3; // num_key_value_heads
-pub const DIM: usize = 64; // head_dim
-pub const LAYERS: usize = 30; // num_hidden_layers
-const THETA: f32 = 100000.0; // rope_theta
-const EPS: f32 = 1e-5; // rms_norm_eps
+pub const HIDDEN: usize = 576;
+pub const INNER: usize = 1536;
+pub const HEADS: usize = 9;
+pub const KV_HEADS: usize = 3;
+pub const DIM: usize = 64;
+pub const LAYERS: usize = 30;
+const THETA: f32 = 100000.0;
+const EPS: f32 = 1e-5;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 pub type Buf = CudaSlice<f32>;
 pub type Position = CudaSlice<i32>;
 pub type Span = (&'static str, CudaEvent, CudaEvent);
 
-pub const MAX_TOKENS: usize = 1024; // must match kvcache.cu
+pub const MAX_TOKENS: usize = 1024;
 
-// one layer's saved keys and values
 pub struct Cache {
     k: Buf,
     v: Buf,
 }
 
-// read one tensor from the model file as f32
 pub fn values(model: &SafeTensors, name: &str) -> Res<Vec<f32>> {
     let tensor = model.tensor(name)?;
     let bytes = tensor.data();
@@ -41,7 +39,6 @@ pub fn values(model: &SafeTensors, name: &str) -> Res<Vec<f32>> {
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect(),
-        // bfloat16 is the top half of an f32
         Dtype::BF16 => bytes
             .chunks_exact(2)
             .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
@@ -50,13 +47,32 @@ pub fn values(model: &SafeTensors, name: &str) -> Res<Vec<f32>> {
     })
 }
 
-// one weight matrix on the GPU: plain f32, or int8 with one scale per row
+#[derive(Clone, Copy, PartialEq)]
+pub enum Precision {
+    F32,
+    F16,
+    Int8,
+}
+
+impl Precision {
+    fn from_env() -> Self {
+        let set = |name: &str| std::env::var(name).is_ok();
+        if set("KILN_INT8") {
+            Self::Int8
+        } else if set("KILN_FP16") {
+            Self::F16
+        } else {
+            Self::F32
+        }
+    }
+}
+
 pub enum Weights {
     F32(Buf),
+    F16(CudaSlice<u16>),
     I8 { w: CudaSlice<i8>, scale: Buf },
 }
 
-// the weights of one layer, already on the GPU
 pub struct Layer {
     input_norm: Buf,
     q: Weights,
@@ -77,7 +93,6 @@ fn grid(x: usize, y: usize, block: u32) -> LaunchConfig {
     }
 }
 
-// the GPU side: a stream and the compiled kernels
 pub struct Gpu {
     ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
@@ -95,10 +110,12 @@ pub struct Gpu {
     gated_i8: CudaFunction,
     qkv_f32: CudaFunction,
     qkv_i8: CudaFunction,
-    pub int8: bool, // set by KILN_INT8=1; decides how `weights` loads
-    // finished buffers, by length, waiting to be used again
+    linear_f16: CudaFunction,
+    gated_f16: CudaFunction,
+    qkv_f16: CudaFunction,
+    pub precision: Precision,
     pool: RefCell<HashMap<usize, Vec<Buf>>>,
-    reuse: bool, // off with KILN_NO_POOL=1, to compare
+    reuse: bool,
     pub profile: RefCell<Option<Vec<Span>>>,
 }
 
@@ -127,7 +144,10 @@ impl Gpu {
             gated_i8: load(mlp, "gated_i8")?,
             qkv_f32: load(mlp, "qkv_f32")?,
             qkv_i8: load(mlp, "qkv_i8")?,
-            int8: std::env::var("KILN_INT8").is_ok(),
+            linear_f16: load(mlp, "linear_f16")?,
+            gated_f16: load(mlp, "gated_f16")?,
+            qkv_f16: load(mlp, "qkv_f16")?,
+            precision: Precision::from_env(),
             pool: Default::default(),
             reuse: std::env::var("KILN_NO_POOL").is_err(),
             profile: RefCell::new(None),
@@ -152,11 +172,18 @@ impl Gpu {
         })
     }
 
-    // copy a matrix to the GPU, quantizing it first if int8 is on
     pub fn weights(&self, data: &[f32], in_dim: usize) -> Res<Weights> {
-        if !self.int8 {
-            return Ok(Weights::F32(self.stream.clone_htod(data)?));
-        }
+        Ok(match self.precision {
+            Precision::F32 => Weights::F32(self.stream.clone_htod(data)?),
+            Precision::F16 => {
+                let half: Vec<u16> = data.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+                Weights::F16(self.stream.clone_htod(&half)?)
+            }
+            Precision::Int8 => self.int8_weights(data, in_dim)?,
+        })
+    }
+
+    fn int8_weights(&self, data: &[f32], in_dim: usize) -> Res<Weights> {
         let mut q = Vec::with_capacity(data.len());
         let mut scales = Vec::with_capacity(data.len() / in_dim);
         for row in data.chunks(in_dim) {
@@ -171,11 +198,9 @@ impl Gpu {
         })
     }
 
-    // run all tokens through one layer
     pub fn layer(&self, x: &Buf, w: &Layer, tokens: usize) -> Result<Buf, DriverError> {
         let len = tokens * HIDDEN;
 
-        // 1. attention block
         let n1 = self.rmsnorm(x, &w.input_norm, tokens)?;
         let q = self.linear(&n1, &w.q, HIDDEN, HEADS * DIM, tokens)?;
         let k = self.linear(&n1, &w.k, HIDDEN, KV_HEADS * DIM, tokens)?;
@@ -186,7 +211,6 @@ impl Gpu {
         let o = self.linear(&a, &w.o, HIDDEN, HIDDEN, tokens)?;
         let h = self.add(x, &o, len)?;
 
-        // 2. feed-forward block
         let n2 = self.rmsnorm(&h, &w.post_norm, tokens)?;
         let gate = self.linear(&n2, &w.gate, HIDDEN, INNER, tokens)?;
         let up = self.linear(&n2, &w.up, HIDDEN, INNER, tokens)?;
@@ -235,13 +259,9 @@ impl Gpu {
         Ok(Some(times))
     }
 
-    // like `layer`, but x holds only the new tokens; `past` tokens are in the cache
     pub fn layer_cached(&self, x: &Buf, w: &Layer, cache: &mut Cache, position: &Position, tokens: usize) -> Result<Buf, DriverError> {
         let len = tokens * HIDDEN;
 
-        // 1. attention block
-        // `recycle` hands a buffer back once the kernels reading it have been queued.
-        // The stream runs kernels in order, so a later write cannot overtake those reads.
         let n1 = self.timed("rmsnorm", || self.rmsnorm(x, &w.input_norm, tokens))?;
         let (q_raw, k_raw, v) = self.timed("q k v o projections", || self.qkv(&n1, w, tokens))?;
         self.recycle(n1);
@@ -253,11 +273,9 @@ impl Gpu {
         self.recycle(q);
         let o = self.timed("q k v o projections", || self.linear(&a, &w.o, HIDDEN, HIDDEN, tokens))?;
         self.recycle(a);
-        // residual add and the next norm share one launch
         let (h, n2) = self.timed("add + rmsnorm", || self.add_norm(x, &o, &w.post_norm, tokens))?;
         self.recycle(o);
 
-        // 2. feed-forward block
         let mixed = self.timed("feed-forward", || self.gated(&n2, &w.gate, &w.up, tokens))?;
         self.recycle(n2);
         let down = self.timed("feed-forward", || self.linear(&mixed, &w.down, INNER, HIDDEN, tokens))?;
@@ -268,14 +286,12 @@ impl Gpu {
         Ok(out)
     }
 
-    // keep a finished buffer for the next `scratch` of the same length
     pub fn recycle(&self, buf: Buf) {
         if self.reuse {
             self.pool.borrow_mut().entry(buf.len()).or_default().push(buf);
         }
     }
 
-    // returns (a + b, RMSNorm(a + b))
     fn add_norm(&self, a: &Buf, b: &Buf, w: &Buf, tokens: usize) -> Result<(Buf, Buf), DriverError> {
         let mut h = self.scratch(tokens * HIDDEN)?;
         let mut y = self.scratch(tokens * HIDDEN)?;
@@ -315,6 +331,13 @@ impl Gpu {
                     .arg(&mut q).arg(&mut k).arg(&mut v)
                     .launch(cfg)?;
             },
+            (Weights::F16(qw), Weights::F16(kw), Weights::F16(vw)) => unsafe {
+                self.stream.launch_builder(&self.qkv_f16)
+                    .arg(&i).arg(&qd).arg(&kvd).arg(x)
+                    .arg(qw).arg(kw).arg(vw)
+                    .arg(&mut q).arg(&mut k).arg(&mut v)
+                    .launch(cfg)?;
+            },
             _ => unreachable!("q, k and v are always loaded the same way"),
         }
         Ok((q, k, v))
@@ -345,7 +368,6 @@ impl Gpu {
         Ok(out)
     }
 
-    // the first half of the feed-forward block in a single launch
     fn gated(&self, x: &Buf, gate_w: &Weights, up_w: &Weights, tokens: usize) -> Result<Buf, DriverError> {
         let mut out = self.scratch(tokens * INNER)?;
         let (i, o) = (HIDDEN as i32, INNER as i32);
@@ -361,12 +383,16 @@ impl Gpu {
                     .arg(&i).arg(&o).arg(x).arg(g).arg(gs).arg(u).arg(us).arg(&mut out)
                     .launch(cfg)?;
             },
+            (Weights::F16(g), Weights::F16(u)) => unsafe {
+                self.stream.launch_builder(&self.gated_f16)
+                    .arg(&i).arg(&o).arg(x).arg(g).arg(u).arg(&mut out)
+                    .launch(cfg)?;
+            },
             _ => unreachable!("gate and up are always loaded the same way"),
         }
         Ok(out)
     }
 
-    // an output buffer without zero-filling: only for kernels that write every element
     fn scratch(&self, len: usize) -> Result<Buf, DriverError> {
         if let Some(buf) = self.pool.borrow_mut().get_mut(&len).and_then(Vec::pop) {
             return Ok(buf);
@@ -381,6 +407,11 @@ impl Gpu {
         match w {
             Weights::F32(w) => unsafe {
                 self.stream.launch_builder(&self.linear)
+                    .arg(&i).arg(&o).arg(x).arg(w).arg(&mut y)
+                    .launch(cfg)?;
+            },
+            Weights::F16(w) => unsafe {
+                self.stream.launch_builder(&self.linear_f16)
                     .arg(&i).arg(&o).arg(x).arg(w).arg(&mut y)
                     .launch(cfg)?;
             },
