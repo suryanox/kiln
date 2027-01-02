@@ -75,5 +75,6 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - CUDA graph test (270 tiny kernels, three runs): separate launches took 0.60 to 0.61 ms to queue and 0.60 to 0.68 ms in total. One graph replay took 0.10 to 0.11 ms to queue and 0.34 to 0.35 ms in total. Not yet built into the engine.
 - Step toward graphs (own stream, token position read from GPU memory): same drafted output, and no meaningful speed change (median 497.1 tokens/s against 495.9 before, four alternating runs each).
 - Graph replay for single-token passes (int8, no drafting, five alternating runs each): 199 of 200 passes replayed, same text with and without drafting, but no speed gain (median 492.3 tokens/s with the graph, 492.4 without). The likely reason is that the GPU, not launching, is now the limit.
+- CUDA event profile (int8, no drafting, 199 tokens): feed-forward 29.3%, q/k/v/o projections 18.2%, attention 17.7%, RMSNorm 7.2%, add + RMSNorm 7.0%, word scoring 7.0%, RoPE + cache 5.6%, add 4.5%, CPU copies 3.6%. The markers slowed the run from 498.4 to 314.4 tokens/s, so use this as a ranking, not as exact times.
 
 
