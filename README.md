@@ -79,5 +79,6 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - int8 kernels load four weights and inputs at a time (`char4`, `float4`): median 535.0 tokens/s against 493.2 before over six alternating runs each, about 8% faster. Accuracy on `eval.txt` is unchanged (310/323, loss 2.7695).
 - Attention loads q and k four values at a time (`float4`), int8, no drafting, five alternating runs each: median 569.5 tokens/s against 532.7 over 199 tokens (about 7% faster), and 458.6 against 393.4 over 799 tokens (about 17% faster). Same text on the lighthouse prompt.
 - Splitting attention's value mixing across all 256 threads: same text over 799 tokens on three prompts, but no clear gain (median 565.5 tokens/s against 560.2 at 199 tokens, 457.4 against 447.4 at 799, both within run-to-run spread). Reverted to keep the simpler kernel.
+- Why long contexts are slower (CUDA event profile, ms per token at 200 and 800 tokens): attention 0.357 to 0.810, RMSNorm 0.181 to 0.263, q/k/v/o projections 0.445 to 0.523, all steps together 2.484 to 3.162. Attention accounts for about two thirds of the growth. Times include marker overhead.
 
 
