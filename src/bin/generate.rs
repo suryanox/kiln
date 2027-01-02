@@ -155,11 +155,17 @@ fn main() -> Res<()> {
         run.timed as f64 / run.secs
     );
 
-    if let Some(times) = engine.gpu.profile.borrow().as_ref() {
+    if let Some(times) = engine.gpu.step_times()? {
         let total: f64 = times.values().sum();
         let mut parts: Vec<_> = times.iter().collect();
         parts.sort_by(|a, b| b.1.total_cmp(a.1));
-        println!("\nwhere the time went:");
+        let per_token = 1000.0 / run.timed as f64;
+        println!(
+            "\nGPU time in steps {:.3} ms per token, wall time {:.3} ms per token",
+            total * per_token,
+            run.secs * per_token
+        );
+        println!("\nwhere the GPU time went:");
         for (name, secs) in parts {
             println!("{name:<22} {:>8.1} ms {:>5.1}%", secs * 1000.0, secs / total * 100.0);
         }

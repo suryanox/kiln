@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig,
+    PushKernelArg, sys,
 };
 use cudarc::nvrtc::compile_ptx;
 use safetensors::{Dtype, SafeTensors};
@@ -21,6 +22,7 @@ const EPS: f32 = 1e-5; // rms_norm_eps
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 pub type Buf = CudaSlice<f32>;
 pub type Position = CudaSlice<i32>;
+pub type Span = (&'static str, CudaEvent, CudaEvent);
 
 pub const MAX_TOKENS: usize = 1024; // must match kvcache.cu
 
@@ -77,6 +79,7 @@ fn grid(x: usize, y: usize, block: u32) -> LaunchConfig {
 
 // the GPU side: a stream and the compiled kernels
 pub struct Gpu {
+    ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
     rmsnorm: CudaFunction,
     rope: CudaFunction,
@@ -96,8 +99,7 @@ pub struct Gpu {
     // finished buffers, by length, waiting to be used again
     pool: RefCell<HashMap<usize, Vec<Buf>>>,
     reuse: bool, // off with KILN_NO_POOL=1, to compare
-    // seconds spent per part, only filled while profiling is on
-    pub profile: RefCell<Option<BTreeMap<&'static str, f64>>>,
+    pub profile: RefCell<Option<Vec<Span>>>,
 }
 
 impl Gpu {
@@ -129,6 +131,7 @@ impl Gpu {
             pool: Default::default(),
             reuse: std::env::var("KILN_NO_POOL").is_err(),
             profile: RefCell::new(None),
+            ctx,
         })
     }
 
@@ -200,19 +203,36 @@ impl Gpu {
         })
     }
 
-    // run one step; while profiling, wait for the GPU and record how long it took
     pub fn timed<T>(&self, name: &'static str, step: impl FnOnce() -> Result<T, DriverError>) -> Result<T, DriverError> {
         if self.profile.borrow().is_none() {
             return step();
         }
-        self.stream.synchronize()?;
-        let start = std::time::Instant::now();
+        let start = self.mark()?;
         let result = step()?;
-        self.stream.synchronize()?;
-        if let Some(times) = self.profile.borrow_mut().as_mut() {
-            *times.entry(name).or_insert(0.0) += start.elapsed().as_secs_f64();
+        let end = self.mark()?;
+        if let Some(spans) = self.profile.borrow_mut().as_mut() {
+            spans.push((name, start, end));
         }
         Ok(result)
+    }
+
+    fn mark(&self) -> Result<CudaEvent, DriverError> {
+        let event = self.ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+        event.record(&self.stream)?;
+        Ok(event)
+    }
+
+    pub fn step_times(&self) -> Result<Option<BTreeMap<&'static str, f64>>, DriverError> {
+        self.stream.synchronize()?;
+        let profile = self.profile.borrow();
+        let Some(spans) = profile.as_ref() else {
+            return Ok(None);
+        };
+        let mut times = BTreeMap::new();
+        for (name, start, end) in spans {
+            *times.entry(*name).or_insert(0.0) += f64::from(start.elapsed_ms(end)?) / 1000.0;
+        }
+        Ok(Some(times))
     }
 
     // like `layer`, but x holds only the new tokens; `past` tokens are in the cache
