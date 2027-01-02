@@ -54,11 +54,19 @@ extern "C" __global__ void attention_at(const int* first, int heads, int kv_head
     size_t kv_step = (size_t)kv_heads * dim;
     size_t kv_at = (size_t)kv_head * dim;
 
+    const float4* q4 = (const float4*)(q + q_at);
     float biggest = -1e30f;
     for (int j = t; j <= pos; j += TEAM) {
+        const float4* k4 = (const float4*)(k + j * kv_step + kv_at);
         float dot = 0.0f;
-        for (int d = 0; d < dim; d++)
-            dot += q[q_at + d] * k[j * kv_step + kv_at + d];
+        for (int d = 0; d < dim / 4; d++) {
+            float4 a = q4[d];
+            float4 b = k4[d];
+            dot += a.x * b.x;
+            dot += a.y * b.y;
+            dot += a.z * b.z;
+            dot += a.w * b.w;
+        }
         scores[j] = dot / sqrtf((float)dim);
         biggest = fmaxf(biggest, scores[j]);
     }
