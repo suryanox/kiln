@@ -43,7 +43,6 @@ extern "C" __global__ void attention_at(const int* first, int heads, int kv_head
                                         float* out) {
     __shared__ float scores[MAX_TOKENS];
     __shared__ float part[TEAM];
-    __shared__ float4 partial[TEAM];
 
     int head = blockIdx.x;
     int token = blockIdx.y;
@@ -94,25 +93,10 @@ extern "C" __global__ void attention_at(const int* first, int heads, int kv_head
         __syncthreads();
     }
 
-    const float4* v4 = (const float4*)(v + kv_at);
-    int width = dim / 4;
-    int lanes = TEAM / width;
-    float4 mixed = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int j = t / width; j <= pos; j += lanes) {
-        float4 value = v4[j * kv_step / 4 + t % width];
-        mixed.x += scores[j] * value.x;
-        mixed.y += scores[j] * value.y;
-        mixed.z += scores[j] * value.z;
-        mixed.w += scores[j] * value.w;
-    }
-    partial[t] = mixed;
-    __syncthreads();
-
     if (t < dim) {
-        const float* sums = (const float*)partial;
-        float total = 0.0f;
-        for (int lane = 0; lane < lanes; lane++)
-            total += sums[lane * dim + t];
-        out[q_at + t] = total / part[0];
+        float mixed = 0.0f;
+        for (int j = 0; j <= pos; j++)
+            mixed += scores[j] * v[j * kv_step + kv_at + t];
+        out[q_at + t] = mixed / part[0];
     }
 }
