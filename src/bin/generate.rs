@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use cudarc::driver::{CudaGraph, sys};
 use kiln::{Buf, Cache, Gpu, HIDDEN, LAYERS, Layer, MAX_TOKENS, Position, Res, Weights, values};
 use safetensors::SafeTensors;
 use tokenizers::Tokenizer;
@@ -12,6 +13,12 @@ struct Engine {
     output: Weights,
 }
 
+struct Replay {
+    graph: CudaGraph,
+    input: Buf,
+    output: Buf,
+}
+
 struct Run {
     ids: Vec<u32>,
     timed: usize,
@@ -19,6 +26,7 @@ struct Run {
     passes: usize,
     drafted: usize,
     accepted: usize,
+    replays: usize,
 }
 
 impl Engine {
@@ -35,18 +43,40 @@ impl Engine {
         Ok(Self { gpu, embed, layers, final_norm, output })
     }
 
-    fn forward(&self, input: &[u32], position: &Position, caches: &mut [Cache]) -> Res<Buf> {
-        let embedded: Vec<f32> = input
-            .iter()
+    fn embed(&self, ids: &[u32]) -> Vec<f32> {
+        ids.iter()
             .map(|&id| id as usize)
             .flat_map(|id| self.embed[id * HIDDEN..(id + 1) * HIDDEN].iter().copied())
-            .collect();
-        let mut x = self.gpu.stream.clone_htod(&embedded)?;
-        for (layer, cache) in self.layers.iter().zip(caches) {
-            let next = self.gpu.layer_cached(&x, layer, cache, position, input.len())?;
+            .collect()
+    }
+
+    fn forward(&self, input: &Buf, position: &Position, caches: &mut [Cache], tokens: usize) -> Res<Buf> {
+        let mut layers = self.layers.iter().zip(caches);
+        let (first, cache) = layers.next().ok_or("the model has no layers")?;
+        let mut x = self.gpu.layer_cached(input, first, cache, position, tokens)?;
+        for (layer, cache) in layers {
+            let next = self.gpu.layer_cached(&x, layer, cache, position, tokens)?;
             self.gpu.recycle(std::mem::replace(&mut x, next));
         }
-        Ok(self.gpu.timed("rmsnorm", || self.gpu.rmsnorm(&x, &self.final_norm, input.len()))?)
+        let out = self.gpu.timed("rmsnorm", || self.gpu.rmsnorm(&x, &self.final_norm, tokens))?;
+        self.gpu.recycle(x);
+        Ok(out)
+    }
+
+    fn capture(&self, position: &mut Position, caches: &mut [Cache]) -> Res<Replay> {
+        let stream = &self.gpu.stream;
+        stream.memcpy_htod(&[MAX_TOKENS as i32 - 1], position)?;
+        let input = stream.clone_htod(&vec![0.0f32; HIDDEN])?;
+        let warm = self.forward(&input, position, caches, 1)?;
+        self.gpu.recycle(warm);
+        stream.synchronize()?;
+
+        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let output = self.forward(&input, position, caches, 1)?;
+        let graph = stream
+            .end_capture(sys::CUgraphInstantiate_flags(0))?
+            .ok_or("nothing was captured")?;
+        Ok(Replay { graph, input, output })
     }
 
     fn predict(&self, hidden: &Buf, rows: usize) -> Res<Vec<u32>> {
@@ -70,6 +100,12 @@ impl Engine {
             .collect::<Res<Vec<_>>>()?;
         let mut ids = prompt.to_vec();
         let mut position = self.gpu.stream.clone_htod(&[0i32])?;
+        let use_graph = std::env::var("KILN_NO_GRAPH").is_err() && std::env::var("KILN_PROFILE").is_err();
+        let mut replay = match use_graph {
+            true => Some(self.capture(&mut position, &mut caches)?),
+            false => None,
+        };
+        let mut replays = 0;
         let goal = prompt.len() + count;
         let (mut past, mut passes, mut drafted, mut accepted) = (0, 0, 0, 0);
         let (mut start, mut first) = (Instant::now(), ids.len());
@@ -78,8 +114,23 @@ impl Engine {
             let guess = draft(&ids, max_draft.min(goal - ids.len() - 1));
             let input = [&ids[past..], &guess[..]].concat();
             self.gpu.stream.memcpy_htod(&[past as i32], &mut position)?;
-            let hidden = self.forward(&input, &position, &mut caches)?;
-            let predictions = self.predict(&hidden, guess.len() + 1)?;
+            let embedded = self.embed(&input);
+            let rows = guess.len() + 1;
+            let predictions = match &mut replay {
+                Some(replay) if input.len() == 1 => {
+                    self.gpu.stream.memcpy_htod(&embedded, &mut replay.input)?;
+                    replay.graph.launch()?;
+                    replays += 1;
+                    self.predict(&replay.output, rows)?
+                }
+                _ => {
+                    let uploaded = self.gpu.stream.clone_htod(&embedded)?;
+                    let hidden = self.forward(&uploaded, &position, &mut caches, input.len())?;
+                    let predictions = self.predict(&hidden, rows)?;
+                    self.gpu.recycle(hidden);
+                    predictions
+                }
+            };
             passes += 1;
             drafted += guess.len();
 
@@ -105,7 +156,7 @@ impl Engine {
 
         let secs = start.elapsed().as_secs_f64();
         let timed = ids.len() - first;
-        Ok(Run { ids, timed, secs, passes, drafted, accepted })
+        Ok(Run { ids, timed, secs, passes, drafted, accepted, replays })
     }
 }
 
@@ -145,8 +196,8 @@ fn main() -> Res<()> {
 
     println!("{}", tokenizer.decode(&run.ids, true).map_err(|e| e.to_string())?);
     println!(
-        "\npasses {}, guesses accepted {}/{}",
-        run.passes, run.accepted, run.drafted
+        "\npasses {} ({} replayed), guesses accepted {}/{}",
+        run.passes, run.replays, run.accepted, run.drafted
     );
     println!(
         "{} tokens in {:.2} s = {:.1} tokens/s",

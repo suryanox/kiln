@@ -73,5 +73,6 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - Fused q, k and v into one kernel (int8, no drafting, 199 timed tokens, eight alternating runs each): median 457.5 tokens/s against 431.2 before, about 6% faster, or 0.13 ms per token for 60 fewer launches. Same opening text. Longer timed runs with a warm-up were much steadier than the earlier 39-token runs.
 - Fused RoPE and the KV cache writes into one kernel (same setup): median 489.8 tokens/s against 456.4, about 7% faster, or 0.15 ms per token for 90 fewer launches. Output with drafting is identical before and after.
 - CUDA graph test (270 tiny kernels, three runs): separate launches took 0.60 to 0.61 ms to queue and 0.60 to 0.68 ms in total. One graph replay took 0.10 to 0.11 ms to queue and 0.34 to 0.35 ms in total. Not yet built into the engine.
+- Step toward graphs (own stream, token position read from GPU memory): same drafted output, and no meaningful speed change (median 497.1 tokens/s against 495.9 before, four alternating runs each).
 
 

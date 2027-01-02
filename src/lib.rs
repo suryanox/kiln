@@ -95,7 +95,6 @@ pub struct Gpu {
     pub int8: bool, // set by KILN_INT8=1; decides how `weights` loads
     // finished buffers, by length, waiting to be used again
     pool: RefCell<HashMap<usize, Vec<Buf>>>,
-    reuse: bool, // off with KILN_NO_POOL=1, to compare
     // seconds spent per part, only filled while profiling is on
     pub profile: RefCell<Option<BTreeMap<&'static str, f64>>>,
 }
@@ -127,7 +126,6 @@ impl Gpu {
             qkv_i8: load(mlp, "qkv_i8")?,
             int8: std::env::var("KILN_INT8").is_ok(),
             pool: Default::default(),
-            reuse: std::env::var("KILN_NO_POOL").is_err(),
             profile: RefCell::new(None),
         })
     }
@@ -250,9 +248,7 @@ impl Gpu {
 
     // keep a finished buffer for the next `scratch` of the same length
     pub fn recycle(&self, buf: Buf) {
-        if self.reuse {
-            self.pool.borrow_mut().entry(buf.len()).or_default().push(buf);
-        }
+        self.pool.borrow_mut().entry(buf.len()).or_default().push(buf);
     }
 
     // returns (a + b, RMSNorm(a + b))
