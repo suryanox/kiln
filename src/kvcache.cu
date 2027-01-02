@@ -13,12 +13,12 @@ __device__ void rotate(int pos, int dim, float theta, const float* x, float* y) 
     y[i + half] = b * c + a * s;
 }
 
-extern "C" __global__ void rope_cache(int first, int heads, int kv_heads, int dim, float theta,
+extern "C" __global__ void rope_cache(const int* first, int heads, int kv_heads, int dim, float theta,
                                       const float* q_in, const float* k_in, const float* v_in,
                                       float* q_out, float* k_cache, float* v_cache) {
     int head = blockIdx.x;
     int token = blockIdx.y;
-    int pos = first + token;
+    int pos = *first + token;
 
     if (head < heads) {
         size_t at = ((size_t)token * heads + head) * dim;
@@ -38,7 +38,7 @@ extern "C" __global__ void rope_cache(int first, int heads, int kv_heads, int di
     }
 }
 
-extern "C" __global__ void attention_at(int first, int heads, int kv_heads, int dim,
+extern "C" __global__ void attention_at(const int* first, int heads, int kv_heads, int dim,
                                         const float* q, const float* k, const float* v,
                                         float* out) {
     __shared__ float scores[MAX_TOKENS];
@@ -46,7 +46,7 @@ extern "C" __global__ void attention_at(int first, int heads, int kv_heads, int 
 
     int head = blockIdx.x;
     int token = blockIdx.y;
-    int pos = first + token;
+    int pos = *first + token;
     int t = threadIdx.x;
     int kv_head = head / (heads / kv_heads);
 

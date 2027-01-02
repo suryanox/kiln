@@ -20,6 +20,7 @@ const EPS: f32 = 1e-5; // rms_norm_eps
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 pub type Buf = CudaSlice<f32>;
+pub type Position = CudaSlice<i32>;
 
 pub const MAX_TOKENS: usize = 1024; // must match kvcache.cu
 
@@ -102,13 +103,14 @@ pub struct Gpu {
 impl Gpu {
     pub fn new() -> Res<Self> {
         let ctx = CudaContext::new(0)?;
+        unsafe { ctx.disable_event_tracking() };
         let load = |source: &str, name: &str| -> Res<CudaFunction> {
             Ok(ctx.load_module(compile_ptx(source)?)?.load_function(name)?)
         };
         let mlp = include_str!("mlp.cu");
         let kv = include_str!("kvcache.cu");
         Ok(Gpu {
-            stream: ctx.default_stream(),
+            stream: ctx.new_stream()?,
             rmsnorm: load(include_str!("rmsnorm.cu"), "rmsnorm")?,
             rope: load(include_str!("rope.cu"), "rope")?,
             attention: load(include_str!("attention.cu"), "attention")?,
@@ -214,7 +216,7 @@ impl Gpu {
     }
 
     // like `layer`, but x holds only the new tokens; `past` tokens are in the cache
-    pub fn layer_cached(&self, x: &Buf, w: &Layer, cache: &mut Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {
+    pub fn layer_cached(&self, x: &Buf, w: &Layer, cache: &mut Cache, position: &Position, tokens: usize) -> Result<Buf, DriverError> {
         let len = tokens * HIDDEN;
 
         // 1. attention block
@@ -223,11 +225,11 @@ impl Gpu {
         let n1 = self.timed("rmsnorm", || self.rmsnorm(x, &w.input_norm, tokens))?;
         let (q_raw, k_raw, v) = self.timed("q k v o projections", || self.qkv(&n1, w, tokens))?;
         self.recycle(n1);
-        let q = self.timed("rope + cache", || self.rope_cache(&q_raw, &k_raw, &v, cache, past, tokens))?;
+        let q = self.timed("rope + cache", || self.rope_cache(&q_raw, &k_raw, &v, cache, position, tokens))?;
         self.recycle(q_raw);
         self.recycle(k_raw);
         self.recycle(v);
-        let a = self.timed("attention", || self.attention_at(&q, cache, past, tokens))?;
+        let a = self.timed("attention", || self.attention_at(&q, cache, position, tokens))?;
         self.recycle(q);
         let o = self.timed("q k v o projections", || self.linear(&a, &w.o, HIDDEN, HIDDEN, tokens))?;
         self.recycle(a);
@@ -298,12 +300,12 @@ impl Gpu {
         Ok((q, k, v))
     }
 
-    fn rope_cache(&self, q: &Buf, k: &Buf, v: &Buf, cache: &mut Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {
+    fn rope_cache(&self, q: &Buf, k: &Buf, v: &Buf, cache: &mut Cache, position: &Position, tokens: usize) -> Result<Buf, DriverError> {
         let mut out = self.scratch(tokens * HEADS * DIM)?;
-        let (first, heads, kv_heads, dim, theta) = (past as i32, HEADS as i32, KV_HEADS as i32, DIM as i32, THETA);
+        let (heads, kv_heads, dim, theta) = (HEADS as i32, KV_HEADS as i32, DIM as i32, THETA);
         unsafe {
             self.stream.launch_builder(&self.rope_cache)
-                .arg(&first).arg(&heads).arg(&kv_heads).arg(&dim).arg(&theta)
+                .arg(position).arg(&heads).arg(&kv_heads).arg(&dim).arg(&theta)
                 .arg(q).arg(k).arg(v)
                 .arg(&mut out).arg(&mut cache.k).arg(&mut cache.v)
                 .launch(grid(HEADS + 2 * KV_HEADS, tokens, 32))?;
@@ -311,12 +313,12 @@ impl Gpu {
         Ok(out)
     }
 
-    fn attention_at(&self, q: &Buf, cache: &Cache, past: usize, tokens: usize) -> Result<Buf, DriverError> {
+    fn attention_at(&self, q: &Buf, cache: &Cache, position: &Position, tokens: usize) -> Result<Buf, DriverError> {
         let mut out = self.scratch(tokens * HIDDEN)?;
-        let (first, heads, kv_heads, dim) = (past as i32, HEADS as i32, KV_HEADS as i32, DIM as i32);
+        let (heads, kv_heads, dim) = (HEADS as i32, KV_HEADS as i32, DIM as i32);
         unsafe {
             self.stream.launch_builder(&self.attention_at)
-                .arg(&first).arg(&heads).arg(&kv_heads).arg(&dim)
+                .arg(position).arg(&heads).arg(&kv_heads).arg(&dim)
                 .arg(q).arg(&cache.k).arg(&cache.v).arg(&mut out)
                 .launch(grid(HEADS, tokens, 256))?;
         }

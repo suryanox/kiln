@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use kiln::{Buf, Cache, Gpu, HIDDEN, LAYERS, Layer, MAX_TOKENS, Res, Weights, values};
+use kiln::{Buf, Cache, Gpu, HIDDEN, LAYERS, Layer, MAX_TOKENS, Position, Res, Weights, values};
 use safetensors::SafeTensors;
 use tokenizers::Tokenizer;
 
@@ -35,7 +35,7 @@ impl Engine {
         Ok(Self { gpu, embed, layers, final_norm, output })
     }
 
-    fn forward(&self, input: &[u32], past: usize, caches: &mut [Cache]) -> Res<Buf> {
+    fn forward(&self, input: &[u32], position: &Position, caches: &mut [Cache]) -> Res<Buf> {
         let embedded: Vec<f32> = input
             .iter()
             .map(|&id| id as usize)
@@ -43,7 +43,7 @@ impl Engine {
             .collect();
         let mut x = self.gpu.stream.clone_htod(&embedded)?;
         for (layer, cache) in self.layers.iter().zip(caches) {
-            let next = self.gpu.layer_cached(&x, layer, cache, past, input.len())?;
+            let next = self.gpu.layer_cached(&x, layer, cache, position, input.len())?;
             self.gpu.recycle(std::mem::replace(&mut x, next));
         }
         Ok(self.gpu.timed("rmsnorm", || self.gpu.rmsnorm(&x, &self.final_norm, input.len()))?)
@@ -69,6 +69,7 @@ impl Engine {
             .map(|_| self.gpu.new_cache())
             .collect::<Res<Vec<_>>>()?;
         let mut ids = prompt.to_vec();
+        let mut position = self.gpu.stream.clone_htod(&[0i32])?;
         let goal = prompt.len() + count;
         let (mut past, mut passes, mut drafted, mut accepted) = (0, 0, 0, 0);
         let (mut start, mut first) = (Instant::now(), ids.len());
@@ -76,7 +77,8 @@ impl Engine {
         'generate: while ids.len() < goal {
             let guess = draft(&ids, max_draft.min(goal - ids.len() - 1));
             let input = [&ids[past..], &guess[..]].concat();
-            let hidden = self.forward(&input, past, &mut caches)?;
+            self.gpu.stream.memcpy_htod(&[past as i32], &mut position)?;
+            let hidden = self.forward(&input, &position, &mut caches)?;
             let predictions = self.predict(&hidden, guess.len() + 1)?;
             passes += 1;
             drafted += guess.len();
