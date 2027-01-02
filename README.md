@@ -77,5 +77,6 @@ Per-row scales brought the outlier test down from 36.4% to 1.064% error (f32 1.0
 - Graph replay for single-token passes (int8, no drafting, five alternating runs each): 199 of 200 passes replayed, same text with and without drafting, but no speed gain (median 492.3 tokens/s with the graph, 492.4 without). The likely reason is that the GPU, not launching, is now the limit.
 - CUDA event profile (int8, no drafting, 199 tokens): feed-forward 29.3%, q/k/v/o projections 18.2%, attention 17.7%, RMSNorm 7.2%, add + RMSNorm 7.0%, word scoring 7.0%, RoPE + cache 5.6%, add 4.5%, CPU copies 3.6%. The markers slowed the run from 498.4 to 314.4 tokens/s, so use this as a ranking, not as exact times.
 - int8 kernels load four weights and inputs at a time (`char4`, `float4`): median 535.0 tokens/s against 493.2 before over six alternating runs each, about 8% faster. Accuracy on `eval.txt` is unchanged (310/323, loss 2.7695).
+- Attention loads q and k four values at a time (`float4`), int8, no drafting, five alternating runs each: median 569.5 tokens/s against 532.7 over 199 tokens (about 7% faster), and 458.6 against 393.4 over 799 tokens (about 17% faster). Same text on the lighthouse prompt.
 
 
